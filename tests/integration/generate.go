@@ -7,8 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
+
+	"github.com/rah-0/margo/util"
 )
 
 const margoModulePath = "github.com/rah-0/margo"
@@ -83,14 +84,7 @@ func isMargoRepository(dir string) bool {
 	if err != nil {
 		return false
 	}
-
-	for line := range strings.Lines(string(content)) {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "module ") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "module ")) == margoModulePath
-		}
-	}
-	return false
+	return util.ModulePath(content) == margoModulePath
 }
 
 func runTestCommand(t testing.TB, dir string, env []string, name string, args ...string) {

@@ -1,10 +1,10 @@
-package db_test
+package util_test
 
 import (
 	"strconv"
 	"testing"
 
-	"github.com/rah-0/margo/db"
+	"github.com/rah-0/margo/util"
 )
 
 type normalizeStringCase struct {
@@ -66,6 +66,7 @@ func TestNormalizeString(t *testing.T) {
 		}},
 		{"separators bypass all camel and digit splitting", []normalizeStringCase{
 			{"userID_stats", "UseridStats"},
+			{"user_firstName", "UserFirstname"},
 			{"_userID", "Userid"},
 			{"userID-Stats", "UseridStats"},
 			{"userID.Stats", "UseridStats"},
@@ -86,6 +87,7 @@ func TestNormalizeString(t *testing.T) {
 			{"userID", "UserId"},
 			{"userIDStats", "UserIdStats"},
 			{"HTTPConnection", "HttpConnection"},
+			{"HTTPServer", "HttpServer"},
 			{"OAuthToken", "OAuthToken"},
 			{"ab", "Ab"},
 			{"AB", "Ab"},
@@ -101,6 +103,7 @@ func TestNormalizeString(t *testing.T) {
 		}},
 		{"numbers", []normalizeStringCase{
 			{"user2fa", "User2Fa"},
+			{"address2line", "Address2Line"},
 			{"123abc", "123Abc"},
 			{"abc123def", "Abc123Def"},
 			{"foo٢bar", "Foo٢Bar"},
@@ -161,7 +164,7 @@ func TestNormalizeString(t *testing.T) {
 			for _, tc := range group.cases {
 				t.Run(strconv.Quote(tc.input), func(t *testing.T) {
 					t.Parallel()
-					if result := db.NormalizeString(tc.input); result != tc.expected {
+					if result := util.NormalizeString(tc.input); result != tc.expected {
 						t.Errorf("NormalizeString(%q) = %q; want %q", tc.input, result, tc.expected)
 					}
 				})

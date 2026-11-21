@@ -1,6 +1,7 @@
 package template_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,15 @@ var (
 		{Name: "animal", DataType: "varchar", ColumnType: "varchar(255)"},
 	}
 )
+
+// schemaNamesCase names tables or columns that generation must reject with
+// want, in an error that holds detail.
+type schemaNamesCase struct {
+	name   string
+	names  []string
+	want   error
+	detail string
+}
 
 // setupTemplateTest gives each generator test an isolated module and output path.
 func setupTemplateTest(t *testing.T) template.Renderer {
@@ -69,5 +79,28 @@ func assertContextAwareStatementPreparation(t *testing.T, content []byte) {
 		if strings.Contains(generated, unexpected) {
 			t.Errorf("generated code contains context-free preparation %q", unexpected)
 		}
+	}
+}
+
+// assertErrorDetail fails t unless err from call wraps want and its message
+// holds detail.
+func assertErrorDetail(t *testing.T, call string, err, want error, detail string) {
+	t.Helper()
+	if !errors.Is(err, want) || !strings.Contains(err.Error(), detail) {
+		t.Errorf("%s error = %v, want %v with %s", call, err, want, detail)
+	}
+}
+
+// reservedDetail is the detail of an error for a database or table name that
+// becomes normalized, a device name that Windows reserves.
+func reservedDetail(name, normalized string) string {
+	return `"` + name + `" becomes ` + normalized + ", which Windows reserves as a device name"
+}
+
+// assertNotExist fails t unless path does not exist.
+func assertNotExist(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("%s exists or cannot be checked: %v", path, err)
 	}
 }

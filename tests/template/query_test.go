@@ -2,6 +2,7 @@ package template_test
 
 import (
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,9 +10,31 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rah-0/margo/errs"
 	"github.com/rah-0/margo/query"
 	"github.com/rah-0/margo/structs"
 )
+
+type queryModesCase struct {
+	name    string
+	queries []structs.NamedQuery
+}
+
+// returnsNamesCase is a general query that CreateGoFileQueries rejects with
+// errs.ErrReturnsName in an error that holds detail, or accepts when detail
+// is empty.
+type returnsNamesCase struct {
+	name   string
+	query  string
+	detail string
+}
+
+// returnsRequiredCase is a many or one query in ResultMode mode without
+// Returns, which rendering rejects with errs.ErrReturnsRequired.
+type returnsRequiredCase struct {
+	query string
+	mode  string
+}
 
 func TestCreateGoFileQueries(t *testing.T) {
 	t.Parallel()
@@ -90,49 +113,113 @@ func TestCreateGoFileQueriesPassesContextToNamedQueries(t *testing.T) {
 	}
 }
 
-func TestCreateGoFileQueriesWithoutReturns(t *testing.T) {
+func TestCreateGoFileQueriesMapAsTable(t *testing.T) {
 	t.Parallel()
-	for _, mode := range []string{"one", "many"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, table := range []string{"gamma", "Alpha"} {
+		t.Run(table, func(t *testing.T) {
+			t.Parallel()
 			renderer := setupTemplateTest(t)
-			queries := []structs.NamedQuery{query.ExtractNamedQuery("-- ResultMode: "+mode+"\nSELECT 1;\n", "MissingReturns")}
+			queries := []structs.NamedQuery{
+				query.ExtractNamedQuery("-- Returns: uuid\nSELECT uuid FROM alpha\n", "ListAlpha"),
+				query.ExtractNamedQuery("-- Returns: uuid\n-- MapAs: "+table+"\nSELECT uuid FROM alpha\n", "FindMapped"),
+			}
+			_, err := renderer.CreateGoFileQueries(tableNames, queries)
+			if !errors.Is(err, errs.ErrMapAsTable) || !strings.Contains(err.Error(), `named query "FindMapped"`) || !strings.Contains(err.Error(), `"`+table+`"`) {
+				t.Fatalf("CreateGoFileQueries error = %v, want ErrMapAsTable naming the query and table", err)
+			}
+			if _, err := os.Stat(renderer.OutputPath); !os.IsNotExist(err) {
+				t.Fatalf("rejected MapAs created output: %v", err)
+			}
+		})
+	}
+}
+
+// TestCreateGoFileQueriesReturnsNames checks that the Returns names of a
+// general many or one query must form distinct exported Go fields, which is
+// reported before any file is written, and that an exec query ignores them.
+func TestCreateGoFileQueriesReturnsNames(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []returnsNamesCase{
+		{name: "not an identifier", query: "-- Returns: name 1x\nSELECT name, 1 AS `1x` FROM beta\n", detail: `: "1x"`},
+		{name: "not exported", query: "-- Returns: 名前\n-- ResultMode: one\nSELECT name AS `名前` FROM beta\n", detail: `: "名前"`},
+		{name: "one field for two names", query: "-- Returns: date_value DateValue\nSELECT a, b FROM beta\n", detail: `: "date_value" and "DateValue" both become DateValue`},
+		{name: "repeated name", query: "-- Returns: uuid name name\n-- ResultMode: one\nSELECT uuid, name, name FROM beta\n", detail: `: "name"`},
+		{name: "exec ignores Returns", query: "-- Returns: 1x 1x\n-- ResultMode: exec\nDELETE FROM beta\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			renderer := setupTemplateTest(t)
+			queries := []structs.NamedQuery{query.ExtractNamedQuery(tc.query, "FindNames")}
+			if tc.detail == "" {
+				if err := renderer.PathCreateDBDir(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := renderer.CreateGoFileQueries(nil, queries); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			_, err := renderer.CreateGoFileQueries(nil, queries)
+			assertErrorDetail(t, "CreateGoFileQueries", err, errs.ErrReturnsName, `named query "FindNames": `+errs.ErrReturnsName.Error()+tc.detail)
+			assertNotExist(t, renderer.OutputPath)
+		})
+	}
+}
+
+// TestCreateGoFileQueriesReturnsRequired checks that a general many or one
+// query without Returns, whose queries.go would not compile, is rejected
+// before any file is written.
+func TestCreateGoFileQueriesReturnsRequired(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []returnsRequiredCase{
+		{query: "SELECT name FROM beta\n", mode: "many"},
+		{query: "-- ResultMode: one\nSELECT name FROM beta WHERE uuid = ?\n", mode: "one"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Parallel()
+			renderer := setupTemplateTest(t)
+			queries := []structs.NamedQuery{query.ExtractNamedQuery(tc.query, "FindNames")}
+			_, err := renderer.CreateGoFileQueries(nil, queries)
+			assertErrorDetail(t, "CreateGoFileQueries", err, errs.ErrReturnsRequired, `named query "FindNames": `+errs.ErrReturnsRequired.Error()+`: ResultMode is "`+tc.mode+`"`)
+			assertNotExist(t, renderer.OutputPath)
+		})
+	}
+}
+
+// TestCreateGoFileQueriesModes compiles the general queries file for each
+// result mode alone and together, so every import combination is checked.
+func TestCreateGoFileQueriesModes(t *testing.T) {
+	t.Parallel()
+	many := query.ExtractNamedQuery("-- Returns: name\nSELECT name FROM beta\n", "ListBeta")
+	one := query.ExtractNamedQuery("-- Returns: name\n-- ResultMode: one\nSELECT name FROM beta WHERE uuid = ?\n", "FindBeta")
+	insert := query.ExtractNamedQuery("-- ResultMode: exec\nINSERT INTO beta (uuid, name) VALUES (?, ?)\n", "InsertBeta")
+	rows := rowsQuery(t, insertBetaNamesSQL, "InsertBetaNames")
+	for _, tc := range []queryModesCase{
+		{name: "many", queries: []structs.NamedQuery{many}},
+		{name: "one", queries: []structs.NamedQuery{one}},
+		{name: "exec", queries: []structs.NamedQuery{insert}},
+		{name: "rows", queries: []structs.NamedQuery{rows}},
+		{name: "all", queries: []structs.NamedQuery{many, one, insert, rows}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			renderer := setupTemplateTest(t)
 			if err := renderer.PathCreateDBDir(); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := renderer.CreateGoFileQueries(nil, queries); err != nil {
+			if _, err := renderer.CreateGoFileQueries(nil, tc.queries); err != nil {
 				t.Fatal(err)
 			}
-			content, err := os.ReadFile(filepath.Join(renderer.OutputPath, "MargoTest", "queries.go"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := "named query MissingReturns (ResultMode=" + mode + "): %w"
-			if !strings.Contains(string(content), want) {
-				t.Fatalf("missing metadata error %q in generated queries", want)
-			}
-			consumerTest := `package MargoTest_test
-
-import (
-	"errors"
-	"strings"
-	"testing"
-
-	generated "example.com/margo-template-test/output/MargoTest"
-	"example.com/margo-template-test/output/errs"
-)
-
-func TestMissingReturns(t *testing.T) {
-	err := generated.QueryMissingReturns().Error
-	if !errors.Is(err, errs.ErrMissingReturns) {
-		t.Fatalf("expected shared metadata error, got %v", err)
-	}
-	if !strings.Contains(err.Error(), "MissingReturns") || !strings.Contains(err.Error(), "ResultMode=` + mode + `") {
-		t.Fatalf("missing query context: %v", err)
-	}
-}
-`
-			if err := os.WriteFile(filepath.Join(renderer.OutputPath, "MargoTest", "queries_test.go"), []byte(consumerTest), 0o600); err != nil {
-				t.Fatal(err)
+			for _, file := range []string{filepath.Join("MargoTest", "queries.go"), filepath.Join("errs", "errors.go")} {
+				content, err := os.ReadFile(filepath.Join(renderer.OutputPath, file))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, unexpected := range []string{"ErrMissingReturns", `"fmt"`} {
+					if strings.Contains(string(content), unexpected) {
+						t.Errorf("%s contains %s", file, unexpected)
+					}
+				}
 			}
 			testGeneratedPackages(t, renderer.OutputPath)
 		})

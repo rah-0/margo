@@ -71,7 +71,7 @@ func (opts Options) validate(ctx context.Context) error {
 		}
 		if input.source != nil {
 			if _, err := fs.ReadDir(input.source, "."); err != nil {
-				return fmt.Errorf("read %s filesystem root: %w", input.name, err)
+				return fmt.Errorf(errs.FmtReadFilesystemRoot, input.name, err)
 			}
 		}
 	}
@@ -97,7 +97,7 @@ func (opts Options) validate(ctx context.Context) error {
 			}
 		}
 		if len(missing) != 0 {
-			return fmt.Errorf("%w: missing %s", errs.ErrInvalidConnection, strings.Join(missing, ", "))
+			return fmt.Errorf(errs.FmtConnectionMissing, errs.ErrInvalidConnection, strings.Join(missing, ", "))
 		}
 	}
 	return nil

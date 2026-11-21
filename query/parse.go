@@ -12,108 +12,80 @@ import (
 	"github.com/rah-0/margo/util"
 )
 
-var selectStarRegex = regexp.MustCompile(`(?i)select\s*\*`)
+// selectStarRegex matches SELECT * where SELECT is a whole word: the character
+// before it, if any, cannot belong to an unquoted SQL word, as
+// util.IsSQLWordByte defines them, so last_select * 2 does not match.
+var selectStarRegex = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z_$\x{80}-\x{10FFFF}])select\s*\*`)
 
-// StripSQLComments removes SQL line and block comments while preserving quoted text.
-func StripSQLComments(s string) string {
-	var out strings.Builder
-	inSingleQuote, inDoubleQuote := false, false
-	inLineComment, inBlockComment := false, false
-
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		next := byte(0)
-		if i+1 < len(s) {
-			next = s[i+1]
-		}
-
-		// Start of line comment --
-		if !inSingleQuote && !inDoubleQuote && !inBlockComment && c == '-' && next == '-' {
-			inLineComment = true
-			i++ // Skip next '-'
-			continue
-		}
-		// End of line comment
-		if inLineComment {
-			if c == '\n' {
-				inLineComment = false
-				out.WriteByte(c)
-			}
-			continue
-		}
-
-		// Start of block comment /*
-		if !inSingleQuote && !inDoubleQuote && !inLineComment && c == '/' && next == '*' {
-			inBlockComment = true
-			i++ // Skip next '*'
-			continue
-		}
-		// End of block comment */
-		if inBlockComment {
-			if c == '*' && next == '/' {
-				inBlockComment = false
-				i++ // Skip next '/'
-			}
-			continue
-		}
-
-		// Handle quoted strings (with escape)
-		if !inLineComment && !inBlockComment {
-			if c == '\'' && !inDoubleQuote {
-				// Check for escaped single quote
-				if inSingleQuote && i+1 < len(s) && s[i+1] == '\'' {
-					out.WriteByte(c)
-					i++ // Skip escaped quote
-				} else {
-					inSingleQuote = !inSingleQuote
-				}
-			} else if c == '"' && !inSingleQuote {
-				// Check for escaped double quote
-				if inDoubleQuote && i+1 < len(s) && s[i+1] == '"' {
-					out.WriteByte(c)
-					i++ // Skip escaped quote
-				} else {
-					inDoubleQuote = !inDoubleQuote
-				}
-			}
-			out.WriteByte(c)
-		}
-	}
-	return out.String()
-}
-
-// CheckNoSelectStar rejects SELECT * in queries with errs.ErrSelectStarNotAllowed.
+// CheckNoSelectStar rejects SELECT * in queries with errs.ErrSelectStarNotAllowed,
+// naming the index of the first query that holds it. Quoted text and comments
+// are ignored.
 func CheckNoSelectStar(queries []string) error {
 	for i, q := range queries {
-		normalized := strings.Join(strings.Fields(q), " ")
+		normalized := strings.Join(strings.Fields(util.SQLSyntax(q)), " ")
 		if selectStarRegex.MatchString(normalized) {
-			return fmt.Errorf("%w (index %d)", errs.ErrSelectStarNotAllowed, i)
+			return fmt.Errorf(errs.FmtSelectStarIndex, errs.ErrSelectStarNotAllowed, i)
 		}
 	}
 	return nil
 }
 
-// ExtractNamedQuery parses SQL and its Params, Returns, ResultMode, and MapAs metadata.
+// CheckNamedQuery validates a parsed query. Its Name must be able to follow
+// the Query or Exec prefix in a Go identifier, its Mode must be many, one, or
+// exec in any case (empty means many), and a many or one query without Rows
+// must have Returns. It then
+// validates the Rows metadata with CheckRows, which requires ResultMode exec.
+// Errors wrap errs.ErrQueryName, errs.ErrResultModeInvalid,
+// errs.ErrReturnsRequired, or a sentinel returned by CheckRows.
+func CheckNamedQuery(nq structs.NamedQuery) error {
+	if !util.IsIdentifierSuffix(nq.Name) {
+		return fmt.Errorf(errs.FmtWrapQuoted, errs.ErrQueryName, nq.Name)
+	}
+	mode := util.NormalizeResultMode(nq.Mode)
+	switch mode {
+	case conf.ResultModeMany, conf.ResultModeOne, conf.ResultModeExec:
+	default:
+		return fmt.Errorf(errs.FmtWrapQuoted, errs.ErrResultModeInvalid, nq.Mode)
+	}
+	// A Rows query must be exec, which CheckRows reports more precisely.
+	if mode != conf.ResultModeExec && len(nq.Returns) == 0 && len(nq.Rows) == 0 {
+		return fmt.Errorf(errs.FmtResultMode, errs.ErrReturnsRequired, mode)
+	}
+	return CheckRows(nq)
+}
+
+// ExtractNamedQuery parses SQL and its Params, Returns, ResultMode, MapAs, and
+// Rows metadata without validating them; CheckNamedQuery does. Mode keeps an
+// unknown ResultMode value in lower case so that it can be reported. With
+// Rows, RowStart and RowEnd locate the VALUES tuple that holds every
+// placeholder in Query. They stay zero when the SQL has no such tuple, which
+// CheckRows reports.
 func ExtractNamedQuery(content string, name string) structs.NamedQuery {
 	var (
-		params, returns []string
-		mode            = conf.ResultModeMany
-		cleanLines      []string
-		mapAs           string
+		params, returns, rows []string
+		mode                  = conf.ResultModeMany
+		cleanLines            []string
+		mapAs                 string
 	)
 
-	for _, line := range strings.Split(content, "\n") {
+	for line := range strings.SplitSeq(content, "\n") {
 		trim := strings.TrimSpace(line)
 
 		if v, ok := util.TrimPrefixCase(trim, "-- Params:"); ok {
-			if v != "" {
-				params = strings.Fields(v)
+			if fields := util.FieldsOrNil(v); fields != nil {
+				params = fields
 			}
 			continue
 		}
 		if v, ok := util.TrimPrefixCase(trim, "-- Returns:"); ok {
-			if v != "" {
-				returns = strings.Fields(v)
+			if fields := util.FieldsOrNil(v); fields != nil {
+				returns = fields
+			}
+			continue
+		}
+		if v, ok := util.TrimPrefixCase(trim, "-- Rows:"); ok {
+			if fields := util.FieldsOrNil(v); fields != nil {
+				rows = fields
 			}
 			continue
 		}
@@ -128,21 +100,28 @@ func ExtractNamedQuery(content string, name string) structs.NamedQuery {
 			continue
 		}
 		// ignore other comment lines
-		if strings.HasPrefix(trim, "--") || strings.HasPrefix(trim, "#") {
+		if util.IsSQLLineComment(trim) {
 			continue
 		}
 		cleanLines = append(cleanLines, line)
 	}
 
-	clean := strings.TrimSpace(StripSQLComments(strings.Join(cleanLines, "\n")))
+	clean := strings.TrimSpace(util.StripSQLComments(strings.Join(cleanLines, "\n")))
 
-	return structs.NamedQuery{
+	nq := structs.NamedQuery{
 		Name:         name,
 		Query:        clean,
 		QueryEncoded: base64.StdEncoding.EncodeToString([]byte(clean)),
 		Params:       params,
 		Returns:      returns,
-		Mode:         mode, // "many" | "one" | "exec"
+		Mode:         mode, // "many" | "one" | "exec", or an unknown value CheckNamedQuery rejects
 		MapAs:        mapAs,
+		Rows:         rows,
 	}
+	if len(rows) > 0 {
+		if start, end, _, err := rowTuple(clean); err == nil {
+			nq.RowStart, nq.RowEnd = start, end
+		}
+	}
+	return nq
 }

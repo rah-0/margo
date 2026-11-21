@@ -12,12 +12,14 @@ runtime dependency.
 **All generated column fields are strings.** SQL `NULL` becomes `""` on read,
 so generated values do not distinguish NULL from an empty string.
 
-Requires **Go 1.27.1 or newer**. Tested with **MariaDB 12.3.3**; MySQL compatibility
-has not been verified.
+Requires **Go 1.27.4 or newer**. Tested with **MariaDB 12.3.3**; MySQL compatibility
+has not been verified. For versioned migration notes, see
+[Breaking changes](BREAKING.md).
 
 [Quick start](#quick-start) · [Go package](#go-package) · [Migrations](#migrations) ·
 [Generated code](#using-generated-code) · [Custom SQL](#custom-sql) ·
-[CLI reference](#cli-reference)
+[CLI reference](#cli-reference) · [Testing](tests/README.md) ·
+[Benchmarks](BENCHMARKS.md)
 
 ## Quick start
 
@@ -27,8 +29,8 @@ Install the CLI:
 go install github.com/rah-0/margo/cmd/margo@latest
 ```
 
-From your application's Go module, generate code for an existing database.
-This example uses a database named `app`; set `DB_PASSWORD` to its user's password:
+Generate code for an existing `app` database, with its user's password in
+`DB_PASSWORD`:
 
 ```bash
 margo \
@@ -39,20 +41,16 @@ margo \
   -outputPath=./generated
 ```
 
-The output directory must be inside a Go module. For a new project, initialize
-one with `go mod init example.com/app`. MarGO creates the output directory if
-needed.
+The output directory must be inside a Go module (`go mod init example.com/app`
+creates one); MarGO creates the directory if needed. Optional flags:
 
-Two optional flags extend this command:
+- `-migrationsPath=./migrations` creates the database if missing and applies
+  [migrations](#migrations) first. Without `-outputPath`, MarGO only migrates
+  and needs no Go module.
+- `-queriesPath=./queries` adds your [custom SQL](#custom-sql).
 
-- `-migrationsPath=./migrations` creates the database if missing and applies SQL
-  migrations before generating code.
-- `-queriesPath=./queries` adds functions for your custom SQL queries.
-
-Omit `-outputPath` to run migrations alone. Custom queries require an output
-path. Without any of these paths, MarGO exits successfully without doing work.
-
-For an `app` database containing a `users` table, the output is:
+With none of these paths, MarGO does nothing and exits successfully. For an
+`app` database with a `users` table, the output is:
 
 ```text
 generated/
@@ -64,309 +62,143 @@ generated/
         └── entity.go
 ```
 
-Each table gets its own package. Database, table, and column names become Go
-identifiers: `app` → `App`, `user_profiles` → `UserProfiles`,
-`last_update` → `LastUpdate`.
+Each table gets its own package, and database, table, and column names become Go
+identifiers: `app` → `App`, `user_profiles` → `UserProfiles`, column
+`last_update` → field `LastUpdate` and constant `FieldLastUpdate`. Generation
+fails when names cannot become distinct Go identifiers or collide with names the
+generated code declares. Database and table names must also be ASCII, distinct
+when case is ignored, and not Windows device names such as `aux`.
 
-Regeneration overwrites generated files; keep application code separate.
-It does not remove obsolete generated files. A generation failure may leave
-partial output. Concurrent runs should use separate output directories.
+Regeneration overwrites generated files, so keep application code separate; it
+does not remove obsolete files. A failed generation may leave partial output,
+and concurrent runs need separate output directories.
 
 ## Go package
 
-Call `runner.Run` to generate code, apply migrations, or do both. Your application
-needs neither a MarGO executable nor a Go toolchain at runtime. Generation still
-needs an enclosing `go.mod`; migrations alone do not.
-
-`runner.Inputs` groups the migration and custom-query filesystems. Pass embedded
-files directly, use `os.DirFS` for disk directories, or use `fs.Sub` to select a
-subdirectory. Generated output is written to the disk `OutputPath`.
-
-### Generate code
-
-Provide connection settings and an output path. MarGO opens and closes the
-database connections; the port defaults to `3306`.
+`runner.Run` does the same from Go; no MarGO executable or Go toolchain is
+needed at runtime:
 
 ```go
 import (
-    "context"
     "os"
 
     "github.com/rah-0/margo/runner"
     "github.com/rah-0/margo/structs"
+
+    "example.com/app/migrations" // declares Files with //go:embed *.sql
 )
 
-func generate(ctx context.Context, password string) error {
-    return runner.Run(ctx, runner.Options{
-        Connection: &structs.ConnectionOptions{
-            User:     "app",
-            Password: password,
-            Host:     "127.0.0.1",
-            Database: "app",
-        },
-        OutputPath: "./generated",
-        Inputs: runner.Inputs{
-            Queries: os.DirFS("./queries"), // Omit when no custom queries are needed.
-        },
-    })
-}
-```
-
-### Apply migrations
-
-Using your connection settings, migrate without generating output:
-
-```go
 err := runner.Run(ctx, runner.Options{
-    Connection: connection,
+    Connection: &structs.ConnectionOptions{
+        User:     "app",
+        Password: password,
+        Host:     "127.0.0.1",
+        Database: "app",
+    },
+    OutputPath: "./generated", // Omit to only migrate.
     Inputs: runner.Inputs{
-        Migrations: os.DirFS("./migrations"),
+        Migrations: migrations.Files,      // Optional.
+        Queries:    os.DirFS("./queries"), // Optional; requires OutputPath.
     },
 })
 ```
 
-MarGO creates the configured database if it is missing. To generate code from
-the migrated schema, add an output path and optional query input:
+- **Connection:** MarGO opens and closes connections from `Connection` (`Port`
+  defaults to 3306) and creates a missing database when migrations run.
+  Alternatively, pass your own `*sql.DB` as `DB` (never both): it stays open,
+  every connection must select the same existing database, and migrations need
+  `multiStatements=true`, autocommit, and no open transaction.
+- **Inputs:** each is an `fs.FS` whose root is the SQL directory itself: an
+  `embed.FS` declared beside the files, `os.DirFS(path)`, or
+  `fs.Sub(files, "dir")` when the files are embedded under a directory.
+  Subdirectories are ignored, so a wrong root reads no files and reports no
+  error.
 
-```go
-err := runner.Run(ctx, runner.Options{
-    Connection: connection,
-    OutputPath: "./generated",
-    Inputs: runner.Inputs{
-        Migrations: os.DirFS("./migrations"),
-        Queries:    os.DirFS("./queries"),
-    },
-})
-```
-
-### Use an existing pool
-
-Pass your application's `*sql.DB` through `DB`:
-
-```go
-err := runner.Run(ctx, runner.Options{
-    DB:         database,
-    OutputPath: "./generated",
-    Inputs: runner.Inputs{
-        Migrations: os.DirFS("./migrations"),
-    },
-})
-```
-
-You remain responsible for closing the pool. Every connection must select the
-same existing database. For migrations, configure `multiStatements=true`, enable
-autocommit, and start without an open transaction. Use `Connection` when you
-need MarGO to create a missing database.
-
-### Embed migrations in an application
-
-Pass embedded SQL directly as a filesystem. Put `embed.go` beside the SQL files
-in a migration package:
-
-```text
-migrations/
-├── embed.go
-├── 0001_users.sql
-└── 0002_email.sql
-```
-
-```go
-package migrations
-
-import "embed"
-
-//go:embed *.sql
-var Files embed.FS
-```
-
-Import that package in your application and pass its filesystem to `runner.Run`:
-
-```go
-err := runner.Run(ctx, runner.Options{
-    Connection: connection,
-    Inputs: runner.Inputs{
-        Migrations: migrations.Files,
-    },
-})
-```
-
-MarGO reads the embedded files directly, without extraction or a migration path.
-This also creates the database if missing; add `OutputPath` to generate bindings
-after the migrations succeed.
-
-For migrations on an existing pool, import `github.com/rah-0/margo/migrate` and
-call its entry point directly:
-
-```go
-err := migrate.Run(ctx, migrate.Options{
-    DB: database,
-    FS: migrations.Files,
-})
-```
-
-The same [pool requirements](#use-an-existing-pool) apply. The pool remains open
-after either call.
-
-A filesystem represents the migration directory itself: MarGO reads its `"."`
-directory and only considers direct children. If `files` embeds
-`_Migrations/*.sql`, import `io/fs` and select that subdirectory with `fs.Sub`:
-
-```go
-source, err := fs.Sub(files, "_Migrations")
-if err != nil {
-    return err
-}
-
-return runner.Run(ctx, runner.Options{
-    Connection: connection,
-    Inputs: runner.Inputs{
-        Migrations: source,
-    },
-})
-```
-
-`Inputs.Migrations` enables migrations when non-nil. An accessible, empty root
-is valid and still enables migrations. A nil input disables migrations in
-`runner.Run`; direct `migrate.Run` requires a non-nil `FS`. Use
-`os.DirFS("./migrations")` to supply files from a disk directory.
-
-MarGO accepts any `fs.FS`, reads it synchronously, and closes the file handles it
-opens. The caller retains ownership and must keep the source valid and stable
-throughout the call. Context cancellation is checked between operations and
-during SQL execution; it cannot interrupt a blocking filesystem operation.
-
-The CLI accepts a disk directory through `-migrationsPath`. Custom queries use
-their own [filesystem input](#embed-custom-queries).
+`migrate.Run(ctx, migrate.Options{DB: database, FS: files})` runs migrations
+alone on your pool, with the same pool requirements, and leaves it open.
+`query.Load(ctx, source)` parses a query directory;
+`query.CheckMapAsTables(queries, tables)` and `query.Verify(ctx, db, queries)`
+run the [query checks](#query-checks) on the result. Validation, migration, and query errors wrap sentinels from
+`github.com/rah-0/margo/errs`; match them with `errors.Is`.
 
 ## Migrations
 
-Keep migrations in a separate directory, with one SQL file per version:
-
-```text
-migrations/
-├── 0001_users.sql
-└── 0002_email.sql
-```
-
-`0001_users.sql`:
+Put one SQL file per version directly in the migrations directory. Keep
+migrations and queries in separate directories; each input reads every `.sql`
+file at its root.
 
 ```sql
+-- 0001_users.sql
 CREATE TABLE IF NOT EXISTS users (
     id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
     name VARCHAR(255) NOT NULL
 );
-```
 
-`0002_email.sql`:
-
-```sql
+-- 0002_email.sql
 ALTER TABLE users
     ADD COLUMN IF NOT EXISTS email VARCHAR(255) NOT NULL DEFAULT '';
 ```
 
-Add `-migrationsPath=./migrations` to the [quick-start command](#quick-start),
-or apply migrations alone:
-
-```bash
-margo \
-  -dbUser=app \
-  -dbPassword="$DB_PASSWORD" \
-  -dbName=app \
-  -dbIp=127.0.0.1 \
-  -migrationsPath=./migrations
-```
-
-The database user needs permission to run the migration SQL and, if necessary,
-create the database. Migration-only runs work outside a Go module.
-
-### Naming and repeated runs
-
-Use filenames such as `0001_users.sql`: a positive version number, an underscore,
-a name, and `.sql`. Names start with a letter or digit and contain ASCII letters,
-digits, underscores, or hyphens. Keep files directly inside the migrations
-directory.
-
-- Start at `0001` for a fresh database and keep versions consecutive.
-- Completed versions are skipped. Add a new file for later changes;
-  editing an applied migration does not rerun it.
-- Keep the full sequence when provisioning fresh databases.
-
-Migrations move forward only; there are no rollback commands.
-
-### Handling a failed migration
+- Name files `<version>_<name>.sql`: a positive version, then a name of ASCII
+  letters, digits, `_`, or `-` that starts with a letter or digit.
+- Versions start at 1 and continue without gaps, or the run fails; padding such
+  as `0001` is optional. Pending versions run in order, once each. MarGO records
+  the applied version in the `margo_schema_version` table, which generation
+  skips. Keep the full sequence to provision new databases.
+- Migrations only move forward: editing an applied file does not rerun it, and
+  `CREATE TABLE IF NOT EXISTS` does not change an existing table, so change the
+  schema in a new file.
+- The database user needs permission to run the SQL and, if necessary, create
+  the database.
+- Concurrent runs on one database take turns; a run that waits more than 30
+  seconds fails with `errs.ErrLockTimeout`.
 
 **Write SQL that is safe to retry, including data changes.** MariaDB DDL can
-commit implicitly, so a failed migration may leave earlier changes applied.
-Inspect the database, make the failed migration safe to retry if necessary,
-and rerun. A migration can also run again if its SQL succeeded but recording its
-completion failed.
+commit implicitly, so a failed migration may leave earlier changes applied, and
+a migration whose SQL succeeded runs again if recording it failed. Inspect the
+database, make the migration safe to retry if necessary, and rerun.
 
-`CREATE TABLE IF NOT EXISTS` only guards creation; it does not update an existing
-table's definition. Use a new migration for later schema changes.
-
-Each migration must finish with the target database selected, autocommit enabled,
-and any transaction committed or rolled back. Complete
-`START TRANSACTION` … `COMMIT` blocks within a file are allowed.
-
-When a migration fails, code generation does not start: existing generated files
-stay unchanged, and missing output directories are not created.
+Each migration must finish with the target database selected, autocommit
+enabled, and no open transaction; complete `START TRANSACTION` … `COMMIT` blocks
+are allowed. Migrations run before generation, so generated code and `MapAs`
+queries use the migrated schema. After a failed migration, generation does not
+start and the output is left untouched.
 
 ## Using generated code
 
-Open a `database/sql` pool with a registered MySQL driver. Initialize the generated
-database package once with your application's pool:
+Open a `database/sql` pool with a registered MySQL driver and pass it once to
+the generated database package's `SetDB` before calling any generated function;
+every table package uses that pool, and `GetDB()` returns it (`nil` if unset).
+
+CRUD operations take values from the entity. `NewQueryParams()` with the
+`Field…` constants chooses columns; `WithWhere` compares the listed fields with
+the entity's values, joined with `AND`:
 
 ```go
-import appdb "example.com/app/generated/App"
+import (
+    appdb "example.com/app/generated/App"
+    users "example.com/app/generated/App/Users"
+)
 
 if err := appdb.SetDB(database); err != nil {
     return err
 }
-```
 
-The database and table packages expose `GetDB() *sql.DB` to retrieve the pool
-supplied to `SetDB`. It returns `nil` if no pool is set.
-
-Then use the generated table packages:
-
-```go
-import (
-    "context"
-    "fmt"
-
-    users "example.com/app/generated/App/Users"
-)
-
-func listUsers(ctx context.Context) error {
-    result := users.DBSelectAllCtx(ctx)
-    if result.Error != nil {
-        return result.Error
-    }
-    for _, user := range result.Entities {
-        fmt.Println(user.Id, user.Name)
-    }
-    return nil
-}
-```
-
-### CRUD and field selection
-
-Use field constants with `NewQueryParams()` to choose columns and filters:
-
-```go
 user := &users.Entity{Name: "Ada"}
 result := user.DBSelectCtx(ctx, users.NewQueryParams().
     WithSelect(users.FieldId, users.FieldName).
     WithWhere(users.FieldName))
+if result.Error != nil {
+    return result.Error
+}
+for _, match := range result.Entities {
+    fmt.Println(match.Id, match.Name)
+}
 ```
-
-CRUD operations take values from the entity. Filters compare the selected fields
-to those values, joined with `AND`. Use `WithInsert` to omit columns that should
-receive database defaults.
 
 | Operation | Behavior |
 | --- | --- |
-| `entity.DBInsert(params)` | Inserts columns from `WithInsert`; defaults to all columns. |
+| `entity.DBInsert(params)` | Inserts columns from `WithInsert`, all by default; omit columns that should receive database defaults. |
 | `entity.DBUpdate(params)` | Requires both `WithUpdate` and `WithWhere`. |
 | `entity.DBDelete(params)` | Deletes rows matching `WithWhere`; defaults to matching all columns. |
 | `entity.DBSelect(params)` | Uses `WithSelect` and `WithWhere`; defaults to all columns and no filter. |
@@ -374,50 +206,24 @@ receive database defaults.
 | `users.DBSelectAll()` | Reads every row and column. |
 | `users.DBTruncate()` | Truncates the table. |
 
-Every operation returns a result with an `Error` field; check it before using
-the other fields. Reads populate `Entities`, writes populate `Result`
-(`sql.Result`), and `DBExists` populates `Exists` while updating the receiver.
+Check a result's `Error` first; reads fill `Entities` and writes fill `Result`
+(`sql.Result`).
 
 ### Contexts and transactions
 
-CRUD operations and custom queries have `Ctx`, `Tx`, and `CtxTx` variants:
-
-```go
-user.DBInsert(params)
-user.DBInsertCtx(ctx, params)
-user.DBInsertTx(tx, params)
-user.DBInsertCtxTx(ctx, tx, params)
-```
-
-Use the database package to begin a transaction, then commit or roll it back:
-
-```go
-tx, err := appdb.NewCtxTx(ctx)
-if err != nil {
-    return err
-}
-defer tx.Rollback()
-
-user := &users.Entity{Id: "1", Name: "Ada"}
-result := user.DBInsertCtxTx(ctx, tx, users.NewQueryParams().
-    WithInsert(users.FieldId, users.FieldName))
-if result.Error != nil {
-    return result.Error
-}
-return tx.Commit()
-```
-
-`NewCtxTxOpts(ctx, opts)` accepts `*sql.TxOptions` for isolation and read-only
-settings. `NewTx()` and `NewTxOpts(opts)` are available without a context.
+CRUD operations and custom queries have `Ctx`, `Tx`, and `CtxTx` variants, such
+as `user.DBInsertCtxTx(ctx, tx, params)`. Begin transactions with the database
+package's `NewTx()`, `NewCtxTx(ctx)`, `NewTxOpts(opts)`, or
+`NewCtxTxOpts(ctx, opts)`, where `opts` is a `*sql.TxOptions`, and commit or roll
+them back yourself.
 
 ## Custom SQL
 
-Pass `-queriesPath=./queries`, or set `Inputs.Queries` when calling MarGO from Go.
-Put one query in each `.sql` file directly inside the source
-directory. Use UpperCamelCase filenames: the filename becomes the function name,
-prefixed with `Query` or `Exec`. List columns explicitly; `SELECT *` is rejected.
-
-For example, `queries/GetUserById.sql`:
+Put one query in each `.sql` file directly in the queries directory
+(`-queriesPath` or `Inputs.Queries`). The filename becomes the function name
+after a `Query` or `Exec` prefix, so use unique UpperCamelCase names of letters,
+digits, and underscores. List columns explicitly; `SELECT *` is rejected. For
+example, `queries/GetUserById.sql`:
 
 ```sql
 -- Returns: id name email
@@ -428,11 +234,12 @@ FROM users
 WHERE id = ?;
 ```
 
-`MapAs: users` places the function in the `Users` package and reuses its `Entity`:
+`MapAs: users` places the function in the `Users` package and reuses its
+`Entity`. Generated code contains the SQL, so no `.sql` files are needed at
+runtime:
 
 ```go
-result := users.QueryGetUserByIdCtx(ctx,
-    users.NewQueryParams().WithParams("1"))
+result := users.QueryGetUserByIdCtx(ctx, users.NewQueryParams().WithParams("1"))
 if result.Error != nil {
     return result.Error
 }
@@ -441,96 +248,20 @@ if result.Exists {
 }
 ```
 
-Custom SQL is included in the generated Go code. Applications running those
-bindings need neither the original `.sql` files nor a query filesystem at
-runtime. Automatic CRUD operations are generated from the database schema and
-require no custom query files.
-
-### Embed custom queries
-
-Put `embed.go` beside the SQL files in a query package:
-
-```text
-queries/
-├── embed.go
-└── GetUserById.sql
-```
-
-```go
-package queries
-
-import "embed"
-
-//go:embed *.sql
-var Files embed.FS
-```
-
-Import that package and pass its filesystem directly to the runner:
-
-```go
-err := runner.Run(ctx, runner.Options{
-    Connection: connection,
-    OutputPath: "./generated",
-    Inputs: runner.Inputs{
-        Queries: queries.Files,
-    },
-})
-```
-
-Migrations and queries can each use their own embedded filesystem:
-
-```go
-err := runner.Run(ctx, runner.Options{
-    Connection: connection,
-    OutputPath: "./generated",
-    Inputs: runner.Inputs{
-        Migrations: migrations.Files,
-        Queries:    queries.Files,
-    },
-})
-```
-
-MarGO applies migrations before generating bindings, so mapped custom queries
-use the migrated schema. General and `MapAs` queries use the same SQL tags and
-parsing rules for disk and embedded inputs.
-
-`Inputs.Queries` represents the query directory itself: MarGO reads its `"."`
-root and direct SQL children without extraction. Use `fs.Sub(files, "_Queries")`
-to select an embedded subdirectory, check its error, and pass the returned
-source as `Inputs.Queries`. Use `os.DirFS("./queries")` for a disk directory.
-An accessible, empty root is valid and adds no custom queries.
-
-A non-nil query input requires an `OutputPath` inside a Go module, including an
-empty filesystem. With a nil query input, generation produces the automatic
-CRUD bindings without custom queries. Query and migration inputs are independent:
-each can use embedded files or a disk directory.
-
-The caller retains ownership of the input and must keep it valid and stable
-throughout generation. MarGO only reads the filesystem and closes handles it
-opens. A blocking filesystem operation cannot be interrupted by context
-cancellation.
-
-To load queries independently, call `query.Load(ctx, source)` from
-`github.com/rah-0/margo/query`. It returns parsed general and table-mapped queries
-as `[]structs.NamedQuery`. Direct users of `template.Renderer` pass those values
-to `CreateGoFileQueries(tableNames, queries)`; rendering does not read SQL files.
-The CLI accepts a disk directory through `-queriesPath`. Generated files are
-written to the disk `OutputPath`.
-
 ### SQL tags
 
-Put each tag on its own line. Separate field names with whitespace, **not commas**.
+Write each tag on its own line exactly as shown (case-sensitive, `-- Tag:`), and
+separate names with whitespace, **not commas**. Other comments follow MariaDB's
+rules and are removed from the generated SQL, except executable comments
+(`/*! */`, `/*M! */`) and optimizer hints (`/*+ */`).
 
 | Tag | Meaning |
 | --- | --- |
-| `-- Returns: id name` | Required for row results. Lists fields in the exact order of the SQL result columns. |
-| `-- ResultMode: many` | `many` (default), `one`, or `exec`; determines how results are read. |
-| `-- MapAs: users` | Uses an existing table's entity and package. The table name must match the schema exactly. |
-| `-- Params: id` | Optional documentation only; it does not control generated parameters. |
-
-With `MapAs`, each `Returns` name must be an exact column name from the mapped
-table. Without it, the function lives in `App/queries.go` and has its own result
-and row types. Row field names become Go identifiers, and their values are strings.
+| `-- Returns: id name` | Required for `many` and `one`. Lists fields in the exact order of the SQL result columns. |
+| `-- ResultMode: many` | `many` (default), `one`, or `exec`. |
+| `-- MapAs: users` | Uses an existing table's package and `Entity`. The table name must match exactly, and `Returns` and `Rows` names must be exact column names. |
+| `-- Params: id` | Documentation only; it does not control generated parameters. |
+| `-- Rows: id name` | `exec` only. The function takes a slice of rows; see [Multi-row writes](#multi-row-writes). |
 
 | Mode | Function | Result fields |
 | --- | --- | --- |
@@ -539,16 +270,68 @@ and row types. Row field names become Go identifiers, and their values are strin
 | `exec` | `Exec<Name>` | `Result` (`sql.Result`), `Error`; no `Returns` tag needed. |
 
 Design `one` queries to return at most one row: mapped queries reject multiple
-rows, while standalone queries read the first row.
+rows, while standalone queries read the first.
 
-SQL containing `?` generates a `*QueryParams` argument. Pass a non-nil
-`NewQueryParams().WithParams(...)`, with values in placeholder order. Queries
-without `?` have no params argument. Custom functions use the same `Ctx`, `Tx`,
-and `CtxTx` suffixes as CRUD methods.
+Without `MapAs`, the function lives in the database package (`App/queries.go`)
+with its own result types, whose string fields are named after the `Returns`
+names; those must become distinct exported Go identifiers.
+
+A query with `?` placeholders takes a non-nil `*QueryParams` from its package's
+`NewQueryParams().WithParams(...)`, with values in placeholder order; queries
+without `?` take none.
 
 See the [SQL examples](tests/integration/testdata/queries) and
 [generated-code usage examples](tests/integration/testdata/generated_runtime_test.go)
 for more.
+
+### Query checks
+
+Generation checks each query against the database: it prepares the SQL,
+confirms that the database counts the same `?` placeholders as MarGO, and, for
+`many` and `one`, runs it read-only without reading rows to confirm that
+`Returns` has one name per result column. Names are not matched to result
+columns, so list them in result-column order. Statements that cannot run that
+way, such as `CALL` or `SELECT ... FOR UPDATE`, skip the column check. Every
+table a query uses must exist when MarGO generates, and the database user needs
+the privileges the queries use. Invalid queries fail with a
+`github.com/rah-0/margo/errs` sentinel.
+
+### Multi-row writes
+
+Add `-- Rows` to an `exec` query to write a slice of rows in one call. Write the
+SQL for one row; MarGO sends all rows in one statement. For example,
+`queries/UpsertUsers.sql`:
+
+```sql
+-- ResultMode: exec
+-- MapAs: users
+-- Rows: id name email
+INSERT INTO users (id, name, email)
+VALUES (?, ?, ?)
+ON DUPLICATE KEY UPDATE name = VALUES(name), email = VALUES(email)
+```
+
+With `MapAs`, the function takes the table's entities instead of `QueryParams`:
+
+```go
+result := users.ExecUpsertUsersCtxTx(ctx, tx, []*users.Entity{
+    {Id: "1", Name: "Ada", Email: "ada@example.com"},
+    {Id: "2", Name: "Grace"},
+})
+```
+
+Without `MapAs`, it takes `[]*Query<Name>Row`, a generated type with one string
+field per name.
+
+- `-- Rows` lists one name per `?`, in order; a name may repeat. The statement
+  must have exactly one `VALUES` tuple, holding every `?`.
+- In `ON DUPLICATE KEY UPDATE`, use `VALUES(col)`; MariaDB does not support the
+  `AS new` row alias.
+- `""` binds as an empty string, not NULL. Write `NULLIF(?, '')` to store NULL.
+- The statement must fit MariaDB's limits of 65,535 placeholders and
+  `max_allowed_packet`. Split larger inputs across calls, in one transaction
+  when they must succeed together.
+- An empty slice does nothing; a nil element panics.
 
 ## CLI reference
 
@@ -563,18 +346,9 @@ for more.
 | `-queriesPath` | No | — | Directory of custom SQL queries; requires `-outputPath`. |
 | `-migrationsPath` | No | — | Directory of numbered SQL migrations. |
 
-Database credentials are required when generation or migrations are requested.
-Run `margo -help` to show usage.
-
-From the source checkout, run or build the CLI with:
-
-```bash
-go run ./cmd/margo
-go build ./cmd/margo
-```
-
-For contributing and performance comparisons, see [Testing](tests/README.md)
-and [Benchmarks](BENCHMARKS.md).
+The required flags apply whenever `-outputPath` or `-migrationsPath` is set.
+Run `margo -help` to show usage. From a source checkout, run or build the CLI
+with `go run ./cmd/margo` or `go build ./cmd/margo`.
 
 ---
 

@@ -1,13 +1,25 @@
 package template
 
 import (
+	"path"
 	"path/filepath"
 
 	"github.com/rah-0/margo/util"
 )
 
+// errsPackage is the package and directory, beside the database package
+// below OutputPath, of the errors shared by the generated packages.
+const errsPackage = "errs"
+
+// errsImport renders the import of package errs, the errors shared by the
+// generated packages, which createGoFileErrors writes to the errs directory
+// below the generated module path outputImportPath.
+func errsImport(outputImportPath string) string {
+	return `errs "` + path.Join(outputImportPath, errsPackage) + `"` + "\n"
+}
+
 func (r Renderer) createGoFileErrors() error {
-	directory := filepath.Join(r.OutputPath, "errs")
+	directory := filepath.Join(r.OutputPath, errsPackage)
 	if err := util.EnsureDir(directory); err != nil {
 		return err
 	}
@@ -18,8 +30,6 @@ func (r Renderer) createGoFileErrors() error {
 var (
 	// ErrDatabaseNotInitialized indicates that SetDB has not supplied a pool.
 	ErrDatabaseNotInitialized = errors.New("database: not initialized")
-	// ErrMissingReturns identifies a named query without required return metadata.
-	ErrMissingReturns = errors.New("query metadata: -- Returns is required")
 	// ErrMultipleRows indicates that a single-row query returned more than one row.
 	ErrMultipleRows = errors.New("query one: expected one row, got multiple")
 	// ErrUpdateParamsRequired identifies missing update or where fields.

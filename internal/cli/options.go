@@ -5,6 +5,7 @@ import (
 	"flag"
 	"io"
 
+	"github.com/rah-0/margo/conf"
 	"github.com/rah-0/margo/structs"
 )
 
@@ -28,7 +29,7 @@ func ParseOptions(args []string, output io.Writer) (Options, error) {
 	flags.StringVar(&connection.Password, "dbPassword", "", "Required")
 	flags.StringVar(&connection.Database, "dbName", "", "Required")
 	flags.StringVar(&connection.Host, "dbIp", "", "Required")
-	flags.StringVar(&connection.Port, "dbPort", "3306", "Required")
+	flags.StringVar(&connection.Port, "dbPort", conf.DefaultPort, "Required")
 	flags.StringVar(&opts.OutputPath, "outputPath", "", "Optional: path where .go files will be created; omit to skip code generation.")
 	flags.StringVar(&opts.QueriesPath, "queriesPath", "", "Optional: path to directory containing .sql query files.")
 	flags.StringVar(&opts.MigrationsPath, "migrationsPath", "", "Optional: path to numbered SQL migrations applied before code generation.")

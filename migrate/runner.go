@@ -32,7 +32,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 	}
 	conn, err := opts.DB.Conn(ctx)
 	if err != nil {
-		return fmt.Errorf("migrate: acquire connection: %w", err)
+		return fmt.Errorf(errs.FmtAcquireConnection, err)
 	}
 	defer func() {
 		err = errors.Join(err, discardConnection(conn))
@@ -43,7 +43,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "DO 0; DO 0"); err != nil {
-		return fmt.Errorf("%w: %w", errs.ErrMultiStatementsRequired, err)
+		return fmt.Errorf(errs.FmtWrapCause, errs.ErrMultiStatementsRequired, err)
 	}
 	name := lockName(database)
 	if err := acquireLock(ctx, conn, name); err != nil {
@@ -67,19 +67,19 @@ func Run(ctx context.Context, opts Options) (err error) {
 		}
 		content, err := fs.ReadFile(opts.FS, migration.Path)
 		if err != nil {
-			return fmt.Errorf("%w: read %q (version %d): %w", errs.ErrMigrationFailed, migration.Path, migration.Version, err)
+			return fmt.Errorf(errs.FmtMigrationRead, errs.ErrMigrationFailed, migration.Path, migration.Version, err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, string(content)); err != nil {
-			return fmt.Errorf("%w: execute %q (version %d): %w", errs.ErrMigrationFailed, migration.Path, migration.Version, err)
+			return fmt.Errorf(errs.FmtMigrationExecute, errs.ErrMigrationFailed, migration.Path, migration.Version, err)
 		}
 		if _, err := validateSession(ctx, conn, database); err != nil {
-			return fmt.Errorf("%w: validate session after %q (version %d): %w", errs.ErrMigrationFailed, migration.Path, migration.Version, err)
+			return fmt.Errorf(errs.FmtMigrationValidateSession, errs.ErrMigrationFailed, migration.Path, migration.Version, err)
 		}
 		if err := saveVersion(ctx, conn, current, migration.Version); err != nil {
-			return fmt.Errorf("%w: save version after %q (version %d): %w", errs.ErrMigrationFailed, migration.Path, migration.Version, err)
+			return fmt.Errorf(errs.FmtMigrationSaveVersion, errs.ErrMigrationFailed, migration.Path, migration.Version, err)
 		}
 		current = migration.Version
 	}

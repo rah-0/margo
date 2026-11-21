@@ -20,7 +20,7 @@ func lockName(database string) string {
 func acquireLock(ctx context.Context, conn *sql.Conn, name string) error {
 	var acquired sql.NullInt64
 	if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, 30)", name).Scan(&acquired); err != nil {
-		return fmt.Errorf("%w: %w", errs.ErrLockFailed, err)
+		return fmt.Errorf(errs.FmtWrapCause, errs.ErrLockFailed, err)
 	}
 	if !acquired.Valid {
 		return errs.ErrLockFailed
@@ -29,7 +29,7 @@ func acquireLock(ctx context.Context, conn *sql.Conn, name string) error {
 		return errs.ErrLockTimeout
 	}
 	if acquired.Int64 != 1 {
-		return fmt.Errorf("%w: GET_LOCK returned %d", errs.ErrLockFailed, acquired.Int64)
+		return fmt.Errorf(errs.FmtGetLockReturned, errs.ErrLockFailed, acquired.Int64)
 	}
 	return nil
 }
@@ -50,9 +50,9 @@ func releaseLock(conn *sql.Conn, name string) error {
 	if err == nil {
 		err = errs.ErrLockReleaseFailed
 	} else {
-		err = fmt.Errorf("%w: %w", errs.ErrLockReleaseFailed, err)
+		err = fmt.Errorf(errs.FmtWrapCause, errs.ErrLockReleaseFailed, err)
 	}
-	return fmt.Errorf("migrate: release advisory lock: %w", err)
+	return fmt.Errorf(errs.FmtReleaseAdvisoryLock, err)
 }
 
 func discardConnection(conn *sql.Conn) error {

@@ -10,6 +10,7 @@ import (
 	"go/token"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -44,10 +45,12 @@ type borrowedErrorsCase struct {
 }
 
 type generationSentinelsCase struct {
-	name   string
-	module string
-	query  string
-	want   error
+	name      string
+	module    string
+	query     string
+	files     []string // Query file names; defaults to FindUsers.sql.
+	want      error
+	unwritten bool // Run must fail before it creates the output directory.
 }
 
 type connectionSignal struct{}
@@ -80,9 +83,24 @@ func (c *testConn) Close() error { c.connector.closed.Add(1); return nil }
 func (*testConn) Begin() (driver.Tx, error) {
 	return nil, testerrs.ErrUnexpectedTransaction
 }
-func (*testConn) Prepare(string) (driver.Stmt, error) {
-	return nil, testerrs.ErrUnexpectedPrepare
+
+// BeginTx starts only the read-only transactions that query.Verify probes in.
+func (*testConn) BeginTx(_ context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if !opts.ReadOnly {
+		return nil, testerrs.ErrUnexpectedTransaction
+	}
+	return testTx{}, nil
 }
+
+// Prepare answers query.Verify as a server would whose schema lacks
+// missingTable.
+func (*testConn) Prepare(query string) (driver.Stmt, error) {
+	if strings.Contains(query, missingTable) {
+		return nil, testerrs.ErrSchemaUnavailable
+	}
+	return testStmt{placeholders: strings.Count(query, "?")}, nil
+}
+
 func (*testConn) Ping(context.Context) error { return nil }
 func (c *testConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if query == "SELECT DATABASE()" {
@@ -93,6 +111,10 @@ func (c *testConn) QueryContext(ctx context.Context, query string, args []driver
 		}
 		return &testRows{values: [][]driver.Value{{c.connector.database}}}, nil
 	}
+	// A query.Verify probe reads the one result column of every query.
+	if strings.HasSuffix(query, " LIMIT 0") {
+		return new(testRows), nil
+	}
 	if c.connector.queryErr != nil {
 		return nil, c.connector.queryErr
 	}
@@ -101,6 +123,27 @@ func (c *testConn) QueryContext(ctx context.Context, query string, args []driver
 	}
 	return new(testRows), nil
 }
+
+// missingTable names a table that the test server's schema lacks.
+const missingTable = "missing_table"
+
+type testStmt struct {
+	placeholders int
+}
+
+func (testStmt) Close() error    { return nil }
+func (s testStmt) NumInput() int { return s.placeholders }
+func (testStmt) Exec([]driver.Value) (driver.Result, error) {
+	return nil, testerrs.ErrUnexpectedPrepare
+}
+func (testStmt) Query([]driver.Value) (driver.Rows, error) {
+	return nil, testerrs.ErrUnexpectedPrepare
+}
+
+type testTx struct{}
+
+func (testTx) Commit() error   { return testerrs.ErrUnexpectedTransaction }
+func (testTx) Rollback() error { return nil }
 
 type testRows struct {
 	values [][]driver.Value
@@ -123,6 +166,26 @@ func borrowedTestPool(t *testing.T, connector *testConnector) *sql.DB {
 	pool.SetMaxOpenConns(3)
 	t.Cleanup(func() { _ = pool.Close() })
 	return pool
+}
+
+// outputFiles returns the content of every file and directory under root by
+// path.
+func outputFiles(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			files[path] = ""
+			return err
+		}
+		content, err := os.ReadFile(path)
+		files[path] = string(content)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
 }
 
 func assertPoolOpen(t *testing.T, pool *sql.DB, connector *testConnector) {
@@ -163,7 +226,9 @@ func TestRunBorrowedQueriesFS(t *testing.T) {
 		{name: "empty root", source: fstest.MapFS{}},
 		{name: "open only", source: &observedFS{source: queries}, custom: true},
 		{name: "read failure", source: &observedFS{source: queries, err: readErr, errPath: readErr.Path}, want: readErr},
-		{name: "invalid query", source: fstest.MapFS{"Invalid.sql": {Data: []byte("SELECT * FROM alpha;")}}, want: errs.ErrSelectStarNotAllowed},
+		{name: "invalid query", source: fstest.MapFS{"Invalid.sql": {Data: []byte("-- Returns: id\nSELECT * FROM alpha;")}}, want: errs.ErrSelectStarNotAllowed},
+		{name: "query the database rejects", source: fstest.MapFS{"FindMissing.sql": {Data: []byte("-- Returns: id\nSELECT id FROM " + missingTable + ";")}}, want: errs.ErrQueryPrepare},
+		{name: "Returns count", source: fstest.MapFS{"FindPair.sql": {Data: []byte("-- Returns: id name\nSELECT id, name FROM app;")}}, want: errs.ErrReturnsCount},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			connector := &testConnector{database: "app"}
@@ -181,10 +246,14 @@ func TestRunBorrowedQueriesFS(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			before := outputFiles(t, output)
 			opts := runner.Options{DB: pool, OutputPath: output, Inputs: runner.Inputs{Queries: test.source}}
 			err := runner.Run(t.Context(), opts)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("Run error = %v, want %v", err, test.want)
+			}
+			if test.want != nil && !maps.Equal(before, outputFiles(t, output)) {
+				t.Fatal("query failure changed the output directory")
 			}
 			if test.want == readErr {
 				var pathErr *fs.PathError
@@ -298,7 +367,16 @@ func TestRunGenerationSentinels(t *testing.T) {
 	for _, tc := range []generationSentinelsCase{
 		{name: "missing module", want: errs.ErrGoModuleNotFound},
 		{name: "missing module directive", module: "go 1.27\n", want: errs.ErrModuleDirectiveNotFound},
-		{name: "select star", module: "module example.com/generated\n\ngo 1.27\n", query: "SELECT * FROM users;", want: errs.ErrSelectStarNotAllowed},
+		{name: "select star", module: "module example.com/generated\n\ngo 1.27\n", query: "-- Returns: id\nSELECT * FROM users;", want: errs.ErrSelectStarNotAllowed, unwritten: true},
+		{name: "rows without tuple", module: "module example.com/generated\n\ngo 1.27\n", query: "-- Rows: id\n-- ResultMode: exec\nUPDATE users SET id = ?", want: errs.ErrRowsTuple, unwritten: true},
+		{name: "invalid result mode", module: "module example.com/generated\n\ngo 1.27\n", query: "-- Returns: id\n-- ResultMode: maybe\nSELECT id FROM users;", want: errs.ErrResultModeInvalid, unwritten: true},
+		{name: "one without returns", module: "module example.com/generated\n\ngo 1.27\n", query: "-- ResultMode: one\nSELECT id FROM users;", want: errs.ErrReturnsRequired, unwritten: true},
+		{name: "default many without returns", module: "module example.com/generated\n\ngo 1.27\n", query: "SELECT id FROM users;", want: errs.ErrReturnsRequired, unwritten: true},
+		{name: "invalid query name", module: "module example.com/generated\n\ngo 1.27\n", query: "-- Returns: id\nSELECT id FROM users;", files: []string{"Find-Users.sql"}, want: errs.ErrQueryName, unwritten: true},
+		{name: "duplicate query name", module: "module example.com/generated\n\ngo 1.27\n", query: "-- Returns: id\nSELECT id FROM users;", files: []string{"FindUsers.SQL", "FindUsers.sql"}, want: errs.ErrQueryNameDuplicate, unwritten: true},
+		// The SQL reads the missing table too, which the test server cannot
+		// prepare, so the MapAs check must come before query.Verify.
+		{name: "missing MapAs table", module: "module example.com/generated\n\ngo 1.27\n", query: "-- MapAs: " + missingTable + "\n-- Returns: id\n-- ResultMode: one\nSELECT id FROM " + missingTable + ";", want: errs.ErrMapAsTable, unwritten: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -312,10 +390,21 @@ func TestRunGenerationSentinels(t *testing.T) {
 			}
 			opts := runner.Options{DB: pool, OutputPath: filepath.Join(root, "generated")}
 			if tc.query != "" {
-				opts.Inputs.Queries = fstest.MapFS{"FindUsers.sql": {Data: []byte(tc.query)}}
+				files := tc.files
+				if files == nil {
+					files = []string{"FindUsers.sql"}
+				}
+				queries := fstest.MapFS{}
+				for _, file := range files {
+					queries[file] = &fstest.MapFile{Data: []byte(tc.query)}
+				}
+				opts.Inputs.Queries = queries
 			}
 			if err := runner.Run(t.Context(), opts); !errors.Is(err, tc.want) {
 				t.Fatalf("Run error = %v, want %v", err, tc.want)
+			}
+			if _, err := os.Stat(opts.OutputPath); tc.unwritten && !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("failure created output: %v", err)
 			}
 			assertPoolOpen(t, pool, connector)
 		})

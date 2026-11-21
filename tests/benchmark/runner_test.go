@@ -33,18 +33,22 @@ func TestGeneratedBenchmarks(t *testing.T) {
 go 1.27
 
 require (
-	entgo.io/ent v0.14.4
-	github.com/go-sql-driver/mysql v1.9.3
+	entgo.io/ent v0.14.6
+	github.com/go-sql-driver/mysql v1.10.2
 	github.com/google/uuid v1.6.0
-	github.com/uptrace/bun v1.2.14
-	github.com/uptrace/bun/dialect/mysqldialect v1.2.14
-	golang.org/x/tools v0.49.0 // Go 1.27-compatible Ent schema loading
+	github.com/uptrace/bun v1.3.0
+	github.com/uptrace/bun/dialect/mysqldialect v1.3.0
+	golang.org/x/tools v0.53.0 // Ent's schema loader needs it to read Go 1.27 export data
 	gorm.io/driver/mysql v1.6.0
-	gorm.io/gorm v1.30.0
+	gorm.io/gorm v1.31.2
 )
 `, benchmarkModule)))
 
-	integration.GenerateInto(t, database, workspace, "")
+	queriesPath, err := filepath.Abs(filepath.Join("testdata", "queries"))
+	if err != nil {
+		t.Fatalf("resolve benchmark queries directory: %v", err)
+	}
+	integration.GenerateInto(t, database, workspace, queriesPath)
 
 	benchmarkPath := filepath.Join(workspace, "MargoTest", "benchmark_test.go")
 	writeBenchmarkFile(t, benchmarkPath, generatedBenchmarkTests)
@@ -62,8 +66,12 @@ require (
 	if count := os.Getenv("MARGO_BENCH_COUNT"); count != "" {
 		benchmarkCount = count
 	}
+	benchmarkPattern := "."
+	if pattern := os.Getenv("MARGO_BENCH"); pattern != "" {
+		benchmarkPattern = pattern
+	}
 	benchmarkArgs := []string{
-		"test", "-mod=mod", "-run", "^$", "-bench", ".", "-benchmem", "-count=" + benchmarkCount,
+		"test", "-mod=mod", "-run", "^$", "-bench", benchmarkPattern, "-benchmem", "-count=" + benchmarkCount,
 		"-timeout=0", "-tags=margo_generated_benchmark",
 	}
 	if benchtime := os.Getenv("MARGO_BENCHTIME"); benchtime != "" {

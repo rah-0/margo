@@ -4,16 +4,16 @@ package MargoTest_test
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 
 	generated "github.com/rah-0/margo/tests/integration/generatedtest/MargoTest"
 	"github.com/rah-0/margo/tests/integration/generatedtest/MargoTest/AllTypes"
@@ -27,10 +27,14 @@ var (
 	identifierSeed atomic.Uint64
 )
 
-type generatedMissingReturnsCase struct {
+// mariaDBIncorrectValue is ER_TRUNCATED_WRONG_VALUE_FOR_FIELD, a value its
+// column type cannot hold.
+const mariaDBIncorrectValue = 1366
+
+type rowsTxEndCase struct {
 	name string
-	mode string
-	errs []error
+	end  func(*sql.Tx) error
+	want int // committed rows afterwards
 }
 
 func TestMain(m *testing.M) {
@@ -81,6 +85,12 @@ func TestGeneratedDatabaseNotInitialized(t *testing.T) {
 			t.Fatalf("uninitialized transaction: tx=%v err=%v", tx, err)
 		}
 	}
+	if result := Alpha.ExecMergeAlphaRows([]*Alpha.Entity{{Uuid: testUUID()}}); result.Result != nil || !errors.Is(result.Error, errs.ErrDatabaseNotInitialized) {
+		t.Fatalf("uninitialized mapped rows: result=%v err=%v", result.Result, result.Error)
+	}
+	if result := generated.ExecInsertBetaNames([]*generated.QueryInsertBetaNamesRow{{Uuid: testUUID()}}); result.Result != nil || !errors.Is(result.Error, errs.ErrDatabaseNotInitialized) {
+		t.Fatalf("uninitialized general rows: result=%v err=%v", result.Result, result.Error)
+	}
 }
 
 func TestGeneratedParameterErrors(t *testing.T) {
@@ -125,29 +135,6 @@ func TestGeneratedMultipleRows(t *testing.T) {
 	} {
 		if result.Exists || !errors.Is(result.Error, errs.ErrMultipleRows) {
 			t.Fatalf("single-row query: exists=%t err=%v", result.Exists, result.Error)
-		}
-	}
-}
-
-func TestGeneratedMissingReturns(t *testing.T) {
-	for _, test := range []generatedMissingReturnsCase{
-		{name: "MissingReturnsOne", mode: "one", errs: []error{
-			generated.QueryMissingReturnsOne().Error,
-			generated.QueryMissingReturnsOneCtx(t.Context()).Error,
-			generated.QueryMissingReturnsOneTx(nil).Error,
-			generated.QueryMissingReturnsOneCtxTx(t.Context(), nil).Error,
-		}},
-		{name: "MissingReturnsMany", mode: "many", errs: []error{
-			generated.QueryMissingReturnsMany().Error,
-			generated.QueryMissingReturnsManyCtx(t.Context()).Error,
-			generated.QueryMissingReturnsManyTx(nil).Error,
-			generated.QueryMissingReturnsManyCtxTx(t.Context(), nil).Error,
-		}},
-	} {
-		for _, err := range test.errs {
-			if !errors.Is(err, errs.ErrMissingReturns) || !strings.Contains(err.Error(), test.name) || !strings.Contains(err.Error(), "ResultMode="+test.mode) {
-				t.Fatalf("named query %s: expected metadata sentinel and query context, got %v", test.name, err)
-			}
 		}
 	}
 }
@@ -680,6 +667,274 @@ func TestExecDeleteOldRows(t *testing.T) {
 	if newLookup.Entity == nil || newLookup.Entity.Animal != "bee" {
 		t.Fatalf("expected new row to remain, got: %+v", newLookup.Entity)
 	}
+}
+
+func TestExecRowsEmpty(t *testing.T) {
+	resetTables(t)
+	for _, rows := range [][]*Alpha.Entity{nil, {}} {
+		for _, result := range []*Alpha.QueryResult{
+			Alpha.ExecMergeAlphaRows(rows),
+			Alpha.ExecMergeAlphaRowsCtx(t.Context(), rows),
+			Alpha.ExecMergeAlphaRowsTx(nil, rows),
+			Alpha.ExecMergeAlphaRowsCtxTx(t.Context(), nil, rows),
+		} {
+			assertRowsAffected(t, result.Result, result.Error, 0)
+		}
+	}
+	for _, rows := range [][]*generated.QueryInsertBetaNamesRow{nil, {}} {
+		for _, result := range []*generated.QueryInsertBetaNamesResult{
+			generated.ExecInsertBetaNames(rows),
+			generated.ExecInsertBetaNamesCtx(t.Context(), rows),
+			generated.ExecInsertBetaNamesTx(nil, rows),
+			generated.ExecInsertBetaNamesCtxTx(t.Context(), nil, rows),
+		} {
+			assertRowsAffected(t, result.Result, result.Error, 0)
+		}
+	}
+}
+
+// TestExecRowsManyRows binds 65,532 placeholders in one statement, close to
+// the 65,535 that MariaDB prepares.
+func TestExecRowsManyRows(t *testing.T) {
+	resetTables(t)
+	rows := alphaRows(16383)
+	result := Alpha.ExecMergeAlphaRows(rows)
+	assertRowsAffected(t, result.Result, result.Error, int64(len(rows)))
+	assertTableCount(t, "alpha", len(rows))
+	for _, row := range []*Alpha.Entity{rows[0], rows[len(rows)-1]} {
+		stored := storedAlpha(t, row.Uuid)
+		if stored.animal != row.Animal || stored.bigNumber.String != row.BigNumber || stored.testField.String != row.TestField {
+			t.Fatalf("stored %+v, want %+v", stored, row)
+		}
+	}
+	count := generated.QueryCountBigNumbers()
+	if want := strconv.Itoa(len(rows) / 2); count.Error != nil || count.Entity == nil || count.Entity.Count != want {
+		t.Fatalf("rows with a NULL BigNumber: %+v, %v; want the %s rows sent with an empty one", count.Entity, count.Error, want)
+	}
+}
+
+func TestExecRowsUpsert(t *testing.T) {
+	resetTables(t)
+	uuids := []string{testUUID(), testUUID(), testUUID()}
+	rows := func(animal, bigNumber, testField string) []*Alpha.Entity {
+		out := make([]*Alpha.Entity, 0, len(uuids))
+		for _, uuid := range uuids {
+			out = append(out, &Alpha.Entity{Uuid: uuid, Animal: animal, BigNumber: bigNumber, TestField: testField})
+		}
+		return out
+	}
+
+	// ON DUPLICATE KEY UPDATE counts a new row once, a changed row twice, and
+	// an unchanged row not at all.
+	result := Alpha.ExecMergeAlphaRowsCtx(t.Context(), rows("cat", "1", "first"))
+	assertRowsAffected(t, result.Result, result.Error, 3)
+	result = Alpha.ExecMergeAlphaRowsCtx(t.Context(), rows("dog", "2", "second"))
+	assertRowsAffected(t, result.Result, result.Error, 6)
+	result = Alpha.ExecMergeAlphaRowsCtx(t.Context(), rows("dog", "2", "second"))
+	assertRowsAffected(t, result.Result, result.Error, 0)
+
+	// NULLIF turns an empty BigNumber into NULL, which COALESCE ignores, and an
+	// empty test_field into a stored NULL.
+	result = Alpha.ExecMergeAlphaRowsCtx(t.Context(), rows("dog", "", ""))
+	assertRowsAffected(t, result.Result, result.Error, 6)
+	if stored := storedAlpha(t, uuids[0]); stored.bigNumber.String != "2" || stored.testField.Valid {
+		t.Fatalf("stored %+v, want BigNumber 2 kept and a NULL test_field", stored)
+	}
+
+	repeated := []*Alpha.Entity{
+		{Uuid: uuids[1], Animal: "ant", TestField: "a"},
+		{Uuid: uuids[1], Animal: "bee", TestField: "b"},
+		{Uuid: uuids[1], Animal: "cow", TestField: "c"},
+	}
+	result = Alpha.ExecMergeAlphaRowsCtx(t.Context(), repeated)
+	if result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	if stored := storedAlpha(t, uuids[1]); stored.animal != "cow" || stored.testField.String != "c" {
+		t.Fatalf("a key repeated in one call stored %+v, want its last row", stored)
+	}
+}
+
+func TestExecRowsGeneral(t *testing.T) {
+	resetTables(t)
+	uuids := []string{testUUID(), testUUID(), testUUID(), testUUID()}
+	rows := func(i int) []*generated.QueryInsertBetaNamesRow {
+		return []*generated.QueryInsertBetaNamesRow{{Uuid: uuids[i], Name: "n"}}
+	}
+	tx, err := generated.NewCtxTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, result := range []*generated.QueryInsertBetaNamesResult{
+		generated.ExecInsertBetaNames(rows(0)),
+		generated.ExecInsertBetaNamesCtx(t.Context(), rows(1)),
+		generated.ExecInsertBetaNamesTx(tx, rows(2)),
+		generated.ExecInsertBetaNamesCtxTx(t.Context(), tx, rows(3)),
+	} {
+		assertRowsAffected(t, result.Result, result.Error, 1)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, uuid := range uuids {
+		stored := Beta.Entity{Uuid: uuid}
+		result := stored.DBExists(Beta.NewQueryParams().WithWhere(Beta.FieldUuid))
+		if result.Error != nil || !result.Exists || stored.Name != "n/n" {
+			t.Fatalf("beta %s: exists=%t name=%q err=%v; want n/n", uuid, result.Exists, stored.Name, result.Error)
+		}
+	}
+}
+
+// TestExecRowsFailure fails the last row, so the call writes no row.
+func TestExecRowsFailure(t *testing.T) {
+	resetTables(t)
+	rows := alphaRows(3000)
+	rows[len(rows)-1].BigNumber = "abc"
+	result := Alpha.ExecMergeAlphaRows(rows)
+	sqlErr, ok := errors.AsType[*mysql.MySQLError](result.Error)
+	if result.Result != nil || !ok || sqlErr.Number != mariaDBIncorrectValue {
+		t.Fatalf("result=%v err=%v; want MariaDB error %d", result.Result, result.Error, mariaDBIncorrectValue)
+	}
+	assertTableCount(t, "alpha", 0)
+}
+
+func TestExecRowsTx(t *testing.T) {
+	for _, tc := range []rowsTxEndCase{
+		{name: "rollback", end: (*sql.Tx).Rollback, want: 0},
+		{name: "commit", end: (*sql.Tx).Commit, want: 3000},
+	} {
+		resetTables(t)
+		tx, err := generated.NewCtxTx(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := Alpha.ExecMergeAlphaRowsCtxTx(t.Context(), tx, alphaRows(3000))
+		assertRowsAffected(t, result.Result, result.Error, 3000)
+		assertTableCount(t, "alpha", 0)
+		if err := tc.end(tx); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		assertTableCount(t, "alpha", tc.want)
+	}
+
+	resetTables(t)
+	tx, err := generated.NewCtxTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := alphaRows(3000)
+	rows[len(rows)-1].BigNumber = "abc"
+	if result := Alpha.ExecMergeAlphaRowsTx(tx, rows); result.Result != nil || result.Error == nil {
+		t.Fatalf("result=%v err=%v; want the last row to fail", result.Result, result.Error)
+	}
+	var written int
+	if err := tx.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM `alpha`").Scan(&written); err != nil {
+		t.Fatal(err)
+	}
+	if written != 0 {
+		t.Fatalf("caller's transaction holds %d rows after the failed statement, want 0", written)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	assertTableCount(t, "alpha", 0)
+}
+
+// TestExecRowsStatementsNotKept checks that calls of any size leave no
+// statement prepared, on the pool or on the transaction's connection.
+func TestExecRowsStatementsNotKept(t *testing.T) {
+	resetTables(t)
+	before := preparedStatements(t)
+	tx, err := generated.NewCtxTx(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, n := range []int{1, 7, 5000, 5003, 16383} {
+		result := Alpha.ExecMergeAlphaRowsCtxTx(t.Context(), tx, alphaRows(n))
+		assertRowsAffected(t, result.Result, result.Error, int64(n))
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if after := preparedStatements(t); after > before {
+		t.Fatalf("prepared statements grew from %d to %d", before, after)
+	}
+}
+
+func TestExecRowsCanceledContext(t *testing.T) {
+	resetTables(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, n := range []int{3, 3000} {
+		if result := Alpha.ExecMergeAlphaRowsCtx(ctx, alphaRows(n)); result.Result != nil || !errors.Is(result.Error, context.Canceled) {
+			t.Fatalf("%d rows with a canceled context: result=%v err=%v", n, result.Result, result.Error)
+		}
+	}
+	assertTableCount(t, "alpha", 0)
+}
+
+// alphaRows returns n new alpha rows; odd rows have an empty BigNumber.
+func alphaRows(n int) []*Alpha.Entity {
+	rows := make([]*Alpha.Entity, n)
+	for i := range rows {
+		rows[i] = &Alpha.Entity{Uuid: testUUID(), Animal: "animal-" + strconv.Itoa(i), TestField: "t" + strconv.Itoa(i)}
+		if i%2 == 0 {
+			rows[i].BigNumber = strconv.Itoa(i)
+		}
+	}
+	return rows
+}
+
+func assertRowsAffected(t *testing.T, result sql.Result, err error, want int64) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil || affected != want {
+		t.Fatalf("RowsAffected = %d, %v; want %d", affected, err, want)
+	}
+}
+
+func assertTableCount(t *testing.T, table string, want int) {
+	t.Helper()
+	var count int
+	if err := database.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM `"+table+"`").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != want {
+		t.Fatalf("%s holds %d committed rows, want %d", table, count, want)
+	}
+}
+
+// alphaRecord is an alpha row read with its NULLs.
+type alphaRecord struct {
+	animal    string
+	bigNumber sql.NullString
+	testField sql.NullString
+}
+
+func storedAlpha(t *testing.T, uuid string) alphaRecord {
+	t.Helper()
+	var record alphaRecord
+	err := database.QueryRowContext(t.Context(), "SELECT `Animal`, `BigNumber`, `test_field` FROM `alpha` WHERE `Uuid` = ?", uuid).
+		Scan(&record.animal, &record.bigNumber, &record.testField)
+	if err != nil {
+		t.Fatalf("read alpha %s: %v", uuid, err)
+	}
+	return record
+}
+
+func preparedStatements(t *testing.T) int {
+	t.Helper()
+	var name string
+	var count int
+	if err := database.QueryRowContext(t.Context(), "SHOW GLOBAL STATUS LIKE 'Prepared_stmt_count'").Scan(&name, &count); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }
 
 func resetTables(t *testing.T) {

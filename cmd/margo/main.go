@@ -44,7 +44,7 @@ func execute(ctx context.Context, args []string, output io.Writer) int {
 	active := opts.OutputPath != "" || opts.QueriesPath != "" || opts.MigrationsPath != ""
 	if active && opts.Connection.Port == "" {
 		// Active CLI operations require a non-empty port.
-		err = fmt.Errorf("%w: -dbPort: must not be empty", errs.ErrInvalidConnection)
+		err = fmt.Errorf(errs.FmtConnectionPortEmpty, errs.ErrInvalidConnection)
 	} else if active && ctx.Err() != nil {
 		err = ctx.Err()
 	} else if err = conf.ValidatePaths(opts.OutputPath, opts.QueriesPath, opts.MigrationsPath); err == nil {

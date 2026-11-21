@@ -7,12 +7,13 @@ import (
 	"fmt"
 	"net"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/rah-0/margo/errs"
 	"github.com/rah-0/margo/structs"
+	"github.com/rah-0/margo/util"
 )
 
 // ConnectContext opens the configured database with cancellation support.
@@ -31,15 +32,15 @@ func ConnectContext(ctx context.Context, opts structs.ConnectionOptions, migrati
 	if migrations {
 		server, err := openConnection(ctx, cfg)
 		if err != nil {
-			return nil, fmt.Errorf("connect to database server: %w", err)
+			return nil, fmt.Errorf(errs.FmtConnectDatabaseServer, err)
 		}
-		_, createErr := server.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS `"+strings.ReplaceAll(opts.Database, "`", "``")+"`")
+		_, createErr := server.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+util.QuoteIdent(opts.Database))
 		closeErr := server.Close()
 		if createErr != nil {
-			createErr = fmt.Errorf("create database %q: %w", opts.Database, createErr)
+			createErr = fmt.Errorf(errs.FmtCreateDatabase, opts.Database, createErr)
 		}
 		if closeErr != nil {
-			closeErr = fmt.Errorf("close database server connection: %w", closeErr)
+			closeErr = fmt.Errorf(errs.FmtCloseDatabaseServer, closeErr)
 		}
 		if err := errors.Join(createErr, closeErr); err != nil {
 			return nil, err
@@ -54,7 +55,7 @@ func ConnectContext(ctx context.Context, opts structs.ConnectionOptions, migrati
 func openConnection(ctx context.Context, cfg *mysql.Config) (*sql.DB, error) {
 	connector, err := mysql.NewConnector(cfg)
 	if err != nil {
-		return nil, fmt.Errorf("configure database connection: %w", err)
+		return nil, fmt.Errorf(errs.FmtConfigureDatabaseConnection, err)
 	}
 	conn := sql.OpenDB(connector)
 
@@ -64,9 +65,9 @@ func openConnection(ctx context.Context, cfg *mysql.Config) (*sql.DB, error) {
 
 	if err = conn.PingContext(ctx); err != nil {
 		if closeErr := conn.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close database: %w", closeErr))
+			err = errors.Join(err, fmt.Errorf(errs.FmtCloseDatabase, closeErr))
 		}
-		return nil, fmt.Errorf("ping database: %w", err)
+		return nil, fmt.Errorf(errs.FmtPingDatabase, err)
 	}
 
 	return conn, nil

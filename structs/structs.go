@@ -26,6 +26,10 @@ type NamedQuery struct {
 
 	Params  []string // from -- Params:
 	Returns []string // from -- Returns:
-	Mode    string   // from -- ResultMode: one|many|exec
+	Mode    string   // from -- ResultMode: one|many|exec; query.CheckNamedQuery rejects other values
 	MapAs   string   // from -- MapAs:
+
+	Rows     []string // from -- Rows: one name per row-tuple placeholder
+	RowStart int      // offset of the -- Rows tuple's "(" in Query
+	RowEnd   int      // offset just past that tuple's ")"
 }

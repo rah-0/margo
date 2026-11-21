@@ -11,3 +11,11 @@ var (
 	ErrMigrationsPathInvalid = errors.New("path: migrations directory does not exist or is not accessible")
 	ErrMigrationsPathNotDir  = errors.New("path: migrations must be a directory")
 )
+
+// Formats for path and file errors.
+const (
+	FmtDanglingSymbolicLink = "%w: dangling symbolic link %q"
+	FmtCreateDirectory      = "create directory %q: %w"
+	FmtFormatGoFile         = "format Go file %q: %w"
+	FmtWriteGoFile          = "write Go file %q: %w"
+)

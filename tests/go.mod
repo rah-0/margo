@@ -1,9 +1,9 @@
 module github.com/rah-0/margo/tests
 
-go 1.27.1
+go 1.27.4
 
 require (
-	github.com/go-sql-driver/mysql v1.10.1
+	github.com/go-sql-driver/mysql v1.10.2
 	github.com/rah-0/margo v0.0.0
 	github.com/testcontainers/testcontainers-go v0.44.0
 	github.com/testcontainers/testcontainers-go/modules/mariadb v0.44.0

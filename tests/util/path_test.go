@@ -131,6 +131,32 @@ func TestGetGoModuleImportPath(t *testing.T) {
 	}
 }
 
+// TestGetGoModuleImportPathRelative checks that a relative output path finds
+// the go.mod above the current directory, as a go:generate directive in a
+// package directory needs.
+func TestGetGoModuleImportPathRelative(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/app\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pkg := filepath.Join(root, "internal", "store")
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(pkg)
+	for _, tc := range []stringMapCase{
+		{"generated", "example.com/app/internal/store/generated"},
+		{".", "example.com/app/internal/store"},
+		{"../store/generated", "example.com/app/internal/store/generated"},
+		{"..", "example.com/app/internal"},
+	} {
+		got, err := util.GetGoModuleImportPath(tc.input)
+		if err != nil || got != tc.want {
+			t.Errorf("GetGoModuleImportPath(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
+		}
+	}
+}
+
 func TestGetGoModuleImportPathErrors(t *testing.T) {
 	t.Run("module file missing", func(t *testing.T) {
 		output := t.TempDir()
@@ -140,7 +166,7 @@ func TestGetGoModuleImportPathErrors(t *testing.T) {
 		}
 	})
 
-	for _, content := range []string{"go 1.27\n", "module \n"} {
+	for _, content := range []string{"go 1.27\n", "module \n", "module // no path\n", "module \"example.com/app\n"} {
 		t.Run("module directive missing", func(t *testing.T) {
 			output := t.TempDir()
 			module := filepath.Join(output, "go.mod")
@@ -152,5 +178,40 @@ func TestGetGoModuleImportPathErrors(t *testing.T) {
 				t.Fatalf("module discovery error = %v, want ErrModuleDirectiveNotFound with file path", err)
 			}
 		})
+	}
+}
+
+func TestModulePath(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []stringMapCase{
+		{"module example.com/project\n\ngo 1.27\n", "example.com/project"},
+		{"module example.com/project", "example.com/project"},
+		{"module example.com/project\r\n\r\ngo 1.27\r\n", "example.com/project"},
+		{"  module example.com/project\n", "example.com/project"},
+		{"\tmodule example.com/project\n", "example.com/project"},
+		{"module   example.com/project  \n", "example.com/project"},
+		{"// header\n\ngo 1.27\n\nmodule example.com/project\n", "example.com/project"},
+		{"module example.com/first\nmodule example.com/second\n", "example.com/first"},
+		// A trailing comment is not part of the path, and a quoted path is unquoted.
+		{"module example.com/project // Deprecated: use example.com/project/v2\n", "example.com/project"},
+		{"module example.com/project//note\n", "example.com/project"},
+		{"module \"example.com/project\"\n", "example.com/project"},
+		{"module `example.com/project`\n", "example.com/project"},
+		{"module \"example.com/project\" // note\r\n", "example.com/project"},
+		{"module // note\n", ""},
+		{"module \"example.com/project\n", ""},
+		{"module \"\"\n", ""},
+		{"", ""},
+		{"go 1.27\n", ""},
+		{"module\n", ""},
+		{"module \n", ""},
+		{"module \r\n", ""},
+		{"modules example.com/project\n", ""},
+		{"// module example.com/project\n", ""},
+		{"require example.com/module v1.0.0\n", ""},
+	} {
+		if got := util.ModulePath([]byte(tc.input)); got != tc.want {
+			t.Errorf("ModulePath(%q) = %q; want %q", tc.input, got, tc.want)
+		}
 	}
 }

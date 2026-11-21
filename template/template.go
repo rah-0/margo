@@ -2,11 +2,12 @@ package template
 
 import (
 	"fmt"
-	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
-	"github.com/rah-0/margo/db"
+	"github.com/rah-0/margo/conf"
+	"github.com/rah-0/margo/errs"
 	"github.com/rah-0/margo/structs"
 	"github.com/rah-0/margo/util"
 )
@@ -20,24 +21,48 @@ type Renderer struct {
 }
 
 func (r Renderer) CreateGoFileEntity(rawTableName string, tfs []structs.TableField, nqs []structs.NamedQuery) error {
-	p := filepath.Join(r.OutputPath, db.NormalizeString(r.DBName), db.NormalizeString(rawTableName), "entity.go")
+	p := filepath.Join(r.tableDir(rawTableName), entityFile)
 	c, err := r.GetFileContentEntity(rawTableName, tfs, nqs)
 	if err != nil {
-		return fmt.Errorf("generate entity for table %q: %w", rawTableName, err)
+		return fmt.Errorf(errs.FmtGenerateTableEntity, rawTableName, err)
 	}
 	if err := r.createGoFileErrors(); err != nil {
-		return fmt.Errorf("create shared errors file: %w", err)
+		return fmt.Errorf(errs.FmtCreateSharedErrorsFile, err)
 	}
 
 	return util.WriteGoFile(p, c)
 }
 
+// GetFileContentEntity renders entity.go of table rawTableName with columns
+// tfs and the named queries nqs mapped to it. It fails with errs.ErrTableName
+// when the table name does not form an ASCII package name valid in an import
+// path, with errs.ErrColumnName
+// or errs.ErrColumnNameDuplicate when the column names do not form distinct
+// Go identifiers, with errs.ErrReturnsRequired when a many or one query has
+// neither Rows nor Returns, with errs.ErrRowsColumn or errs.ErrReturnsColumn
+// when a Rows or Returns name of a query is not exactly a column, with
+// errs.ErrColumnNameConflict when a column becomes an Entity field with the
+// name of an Entity method or a Field constant that entity.go also declares,
+// and with errs.ErrQueryNameConflict when a name that a query generates is
+// declared twice in entity.go: by entity.go itself or by an earlier query.
 func (r Renderer) GetFileContentEntity(rawTableName string, tfs []structs.TableField, nqs []structs.NamedQuery) (string, error) {
-	outputImportPath, err := util.GetGoModuleImportPath(r.OutputPath)
-	if err != nil {
-		return "", fmt.Errorf("resolve output module %q: %w", r.OutputPath, err)
+	if _, err := checkPathName(rawTableName, errs.ErrTableName); err != nil {
+		return "", err
 	}
-	t := "package " + db.NormalizeString(rawTableName) + "\n\n"
+	columns := columnNames(tfs)
+	if err := checkSchemaNames(columns, util.IsIdentifier, errs.ErrColumnName, errs.ErrColumnNameDuplicate); err != nil {
+		return "", err
+	}
+	for _, nq := range nqs {
+		if err := checkMappedQuery(nq, columns); err != nil {
+			return "", err
+		}
+	}
+	outputImportPath, err := r.outputImportPath()
+	if err != nil {
+		return "", err
+	}
+	t := "package " + util.NormalizeString(rawTableName) + "\n\n"
 	t += GetCommentWarning()
 	t += GetImports(outputImportPath, nqs)
 	t += r.GetConsts(rawTableName, tfs)
@@ -46,6 +71,12 @@ func (r Renderer) GetFileContentEntity(rawTableName string, tfs []structs.TableF
 	t += GetGeneralFunctions(tfs, nqs)
 	t += GetDBFunctions()
 	t += GetNamedQueryFunctions(nqs)
+	if hasRowsQueries(nqs) {
+		t += getRowsFunctions()
+	}
+	if err := checkConflicts(entityFile, t, entitySources(tfs, nqs)); err != nil {
+		return "", err
+	}
 
 	return t, nil
 }
@@ -59,24 +90,25 @@ func GetCommentWarning() string {
 }
 
 func GetImports(outputImportPath string, nqs []structs.NamedQuery) string {
-	imports := "import (\n"
-	imports += `"context"` + "\n"
-	imports += `"database/sql"` + "\n"
-	if len(nqs) > 0 {
-		imports += `"encoding/base64"` + "\n"
-	}
-	imports += `"strings"` + "\n"
-	imports += `"sync"` + "\n\n"
-	imports += `errs "` + path.Join(outputImportPath, "errs") + `"` + "\n"
-	imports += ")\n\n"
-	return imports
+	return importDecl(outputImportPath, len(nqs) > 0, []string{"strings"}, nil)
 }
 
+// columnNames returns the name of each column in tfs.
+func columnNames(tfs []structs.TableField) []string {
+	names := make([]string, 0, len(tfs))
+	for _, tf := range tfs {
+		names = append(names, tf.Name)
+	}
+	return names
+}
+
+// GetConsts renders FQTN, the quoted MariaDB name of the table, and one Field
+// constant per column holding its raw name, all as Go string literals.
 func (r Renderer) GetConsts(rawTableName string, tfs []structs.TableField) string {
 	t := "const (\n"
-	t += `FQTN = "` + "`" + r.DBName + "`.`" + rawTableName + "`" + `"` + "\n"
+	t += "FQTN = " + strconv.Quote(util.QuoteIdent(r.DBName)+"."+util.QuoteIdent(rawTableName)) + "\n"
 	for _, tf := range tfs {
-		t += "Field" + db.NormalizeString(tf.Name) + " = " + `"` + tf.Name + `"` + "\n"
+		t += fieldConst(tf.Name) + " = " + strconv.Quote(tf.Name) + "\n"
 	}
 	t += ")\n\n"
 	return t
@@ -85,29 +117,16 @@ func (r Renderer) GetConsts(rawTableName string, tfs []structs.TableField) strin
 func GetVars(tfs []structs.TableField, nqs []structs.NamedQuery) string {
 	var fieldList []string
 	for _, tf := range tfs {
-		fieldList = append(fieldList, "Field"+db.NormalizeString(tf.Name))
+		fieldList = append(fieldList, fieldConst(tf.Name))
 	}
 
 	t := "var (\n"
 	t += "Fields = []string{" + strings.Join(fieldList, ",") + "}\n"
-	t += "db *sql.DB\n"
-	t += "stmtMu sync.RWMutex\n"
-	t += "stmtCache = make(map[string]*sql.Stmt)\n"
-	if len(nqs) > 0 {
-		t += "queries = map[string]*NamedQuery{\n"
-		for _, nq := range nqs {
-			t += `"` + nq.Name + `": {QueryEncoded: "` + nq.QueryEncoded + `"},` + "\n"
-		}
-		t += "}\n"
-	}
+	t += sharedVars(nqs)
 	t += ")\n\n"
 
 	if len(nqs) > 0 {
-		t += "type NamedQuery struct {\n"
-		t += "\tName string\n"
-		t += "\tQuery string\n"
-		t += "\tQueryEncoded string\n"
-		t += "}\n\n"
+		t += namedQueryType()
 	}
 
 	return t
@@ -116,47 +135,12 @@ func GetVars(tfs []structs.TableField, nqs []structs.NamedQuery) string {
 func GetStruct(tfs []structs.TableField) string {
 	t := "type Entity struct {\n"
 	for _, tf := range tfs {
-		t += db.NormalizeString(tf.Name) + " string `json:\",omitempty,omitzero\"`\n"
+		t += util.NormalizeString(tf.Name) + " string `json:\",omitempty,omitzero\"`\n"
 	}
 	t += "}\n\n"
 
 	// QueryParams struct with builder methods
-	t += "type QueryParams struct {\n"
-	t += "	Select []string\n"
-	t += "	Where  []string\n"
-	t += "	Insert []string\n"
-	t += "	Update []string\n"
-	t += "	Params []any\n"
-	t += "}\n\n"
-
-	t += "func NewQueryParams() *QueryParams {\n"
-	t += "	return &QueryParams{}\n"
-	t += "}\n\n"
-
-	t += "func (qp *QueryParams) WithSelect(fields ...string) *QueryParams {\n"
-	t += "	qp.Select = fields\n"
-	t += "	return qp\n"
-	t += "}\n\n"
-
-	t += "func (qp *QueryParams) WithWhere(fields ...string) *QueryParams {\n"
-	t += "	qp.Where = fields\n"
-	t += "	return qp\n"
-	t += "}\n\n"
-
-	t += "func (qp *QueryParams) WithInsert(fields ...string) *QueryParams {\n"
-	t += "	qp.Insert = fields\n"
-	t += "	return qp\n"
-	t += "}\n\n"
-
-	t += "func (qp *QueryParams) WithUpdate(fields ...string) *QueryParams {\n"
-	t += "	qp.Update = fields\n"
-	t += "	return qp\n"
-	t += "}\n\n"
-
-	t += "func (qp *QueryParams) WithParams(params ...any) *QueryParams {\n"
-	t += "	qp.Params = params\n"
-	t += "	return qp\n"
-	t += "}\n\n"
+	t += queryParamsType("Select", "Where", "Insert", "Update")
 
 	// QueryResult struct
 	t += "type QueryResult struct {\n"
@@ -171,31 +155,22 @@ func GetStruct(tfs []structs.TableField) string {
 }
 
 func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) string {
+	columns := columnNames(tfs)
 	t := "func SetDB(x *sql.DB) error {\n"
 	t += "	db = x\n"
 	if len(nqs) > 0 {
-		t += "    for _, q := range queries {\n"
-		t += "        b, err := base64.StdEncoding.DecodeString(q.QueryEncoded)\n"
-		t += "        if err != nil {\n"
-		t += "            return err\n"
-		t += "        }\n"
-		t += "        q.Query = string(b)\n"
-		t += "    }\n"
+		t += decodeQueries()
 	}
 	t += "    return nil\n"
 	t += "}\n\n"
 
-	t += "// GetDB returns the pool supplied to SetDB, or nil if none is set.\n"
-	t += "func GetDB() *sql.DB {\n"
-	t += "\treturn db\n"
-	t += "}\n\n"
+	t += getDBFunc()
 
 	t += "func (x *Entity) GetFieldValue(field string) any {\n"
 	t += "	switch field {\n"
 	for _, tf := range tfs {
-		tfn := db.NormalizeString(tf.Name)
-		t += "	case Field" + tfn + ":\n"
-		t += "		return x." + tfn + "\n"
+		t += "	case " + fieldConst(tf.Name) + ":\n"
+		t += "		return x." + util.NormalizeString(tf.Name) + "\n"
 	}
 	t += "	}\n"
 	t += "	return nil\n"
@@ -212,8 +187,7 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 	t += "func GetValuePlaceholder(field string) string {\n"
 	t += "	switch field {\n"
 	for _, tf := range tfs {
-		tfn := db.NormalizeString(tf.Name)
-		t += "	case Field" + tfn + ":\n"
+		t += "	case " + fieldConst(tf.Name) + ":\n"
 		t += "		return \"?\"\n"
 	}
 	t += "	}\n"
@@ -231,9 +205,9 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 	t += "func GetQualifiedField(field string) string {\n"
 	t += "	switch field {\n"
 	for _, tf := range tfs {
-		tfn := db.NormalizeString(tf.Name)
-		t += "	case Field" + tfn + ":\n"
-		t += "		return FQTN + \".`\" + Field" + tfn + " + \"`\"\n"
+		field := fieldConst(tf.Name)
+		t += "	case " + field + ":\n"
+		t += "		return FQTN + \".`\" + " + field + " + \"`\"\n"
 	}
 	t += "	}\n"
 	t += "	return \"\"\n"
@@ -250,9 +224,9 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 	t += "func GetQualifiedPlaceholder(field string) string {\n"
 	t += "	switch field {\n"
 	for _, tf := range tfs {
-		tfn := db.NormalizeString(tf.Name)
-		t += "	case Field" + tfn + ":\n"
-		t += "		return FQTN + \".`\" + Field" + tfn + " + \"` = ?\"\n"
+		field := fieldConst(tf.Name)
+		t += "	case " + field + ":\n"
+		t += "		return FQTN + \".`\" + " + field + " + \"` = ?\"\n"
 	}
 	t += "	}\n"
 	t += "	return \"\"\n"
@@ -266,43 +240,19 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 	t += "	return placeholders\n"
 	t += "}\n\n"
 
-	t += "func getPreparedStmt(ctx context.Context, query string) (*sql.Stmt, error) {\n"
-	t += "	stmtMu.RLock()\n"
-	t += "	if stmt, ok := stmtCache[query]; ok {\n"
-	t += "		stmtMu.RUnlock()\n"
-	t += "		return stmt, nil\n"
-	t += "	}\n"
-	t += "	stmtMu.RUnlock()\n\n"
-	t += "	stmtMu.Lock()\n"
-	t += "	defer stmtMu.Unlock()\n"
-	t += "	if stmt, ok := stmtCache[query]; ok {\n"
-	t += "		return stmt, nil\n"
-	t += "	}\n"
-	t += "	if ctx == nil {\n"
-	t += "		ctx = context.Background()\n"
-	t += "	}\n"
-	t += "	stmt, err := db.PrepareContext(ctx, query)\n"
-	t += "	if err != nil {\n"
-	t += "		return nil, err\n"
-	t += "	}\n"
-	t += "	stmtCache[query] = stmt\n"
-	t += "	return stmt, nil\n"
-	t += "}\n\n"
+	t += preparedStmtFunc()
 
 	t += "func scanRow(fields []string, rows *sql.Rows) (*Entity, error) {\n"
 	t += "	x := &Entity{}\n"
 	t += "	var (\n"
-	for _, tf := range tfs {
-		t += "		ptr" + db.NormalizeString(tf.Name) + " *string\n"
-	}
+	t += ptrDecls("", columns)
 	t += "		scanTargets []any\n"
 	t += "	)\n\n"
 	t += "	for _, field := range fields {\n"
 	t += "		switch field {\n"
 	for _, tf := range tfs {
-		tfn := db.NormalizeString(tf.Name)
-		t += "		case Field" + tfn + ":\n"
-		t += "			scanTargets = append(scanTargets, &ptr" + tfn + ")\n"
+		t += "		case " + fieldConst(tf.Name) + ":\n"
+		t += "			scanTargets = append(scanTargets, &" + ptrVar(tf.Name) + ")\n"
 	}
 	t += "		}\n"
 	t += "	}\n\n"
@@ -310,14 +260,7 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 	t += "	if err != nil {\n"
 	t += "		return nil, err\n"
 	t += "	}\n\n"
-	for _, tf := range tfs {
-		tfn := db.NormalizeString(tf.Name)
-		t += "	if ptr" + tfn + " != nil {\n"
-		t += "		x." + tfn + " = *ptr" + tfn + "\n"
-		t += "	} else {\n"
-		t += "		x." + tfn + " = \"\"\n"
-		t += "	}\n"
-	}
+	t += ptrCopies(columns)
 	t += "	return x, nil\n"
 	t += "}\n\n"
 
@@ -333,15 +276,7 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 	t += "    return results, nil\n"
 	t += "}\n\n"
 
-	t += "func bindStmtCtxTx(base *sql.Stmt, ctx context.Context, tx *sql.Tx) (*sql.Stmt, bool) {\n"
-	t += "	if tx == nil {\n"
-	t += "		return base, false\n"
-	t += "	}\n"
-	t += "	if ctx != nil {\n"
-	t += "		return tx.StmtContext(ctx, base), true\n"
-	t += "	}\n"
-	t += "	return tx.Stmt(base), true\n"
-	t += "}\n\n"
+	t += bindStmtFunc()
 
 	t += "func execCore(ctx context.Context, tx *sql.Tx, query string, args ...any) (res sql.Result, err error) {\n"
 	t += "	stmt, err := getPreparedStmt(ctx, query)\n"
@@ -397,243 +332,81 @@ func GetGeneralFunctions(tfs []structs.TableField, nqs []structs.NamedQuery) str
 }
 
 func GetDBFunctions() string {
-	t := ""
+	t := variantFuncs("DBTruncate", nil, "*QueryResult", func(ctxTx string) string {
+		return "res, err := execCore(" + ctxTx + ", \"TRUNCATE TABLE \"+FQTN); return &QueryResult{Result: res, Error: err}"
+	})
 
-	t += "func DBTruncate() *QueryResult { res, err := execCore(nil, nil, \"TRUNCATE TABLE \"+FQTN); return &QueryResult{Result: res, Error: err} }\n"
-	t += "func DBTruncateCtx(ctx context.Context) *QueryResult { res, err := execCore(ctx, nil, \"TRUNCATE TABLE \"+FQTN); return &QueryResult{Result: res, Error: err} }\n"
-	t += "func DBTruncateTx(tx *sql.Tx) *QueryResult { res, err := execCore(nil, tx, \"TRUNCATE TABLE \"+FQTN); return &QueryResult{Result: res, Error: err} }\n"
-	t += "func DBTruncateCtxTx(ctx context.Context, tx *sql.Tx) *QueryResult { res, err := execCore(ctx, tx, \"TRUNCATE TABLE \"+FQTN); return &QueryResult{Result: res, Error: err} }\n\n"
-
-	t += "func (x *Entity) DBInsert(params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToInsert := Fields\n"
-	t += "	if params != nil && len(params.Insert) > 0 { fieldsToInsert = params.Insert }\n"
-	t += "	q := \"INSERT INTO \" + FQTN + \" (\" + strings.Join(GetQualifiedFields(fieldsToInsert), \", \") + \") VALUES (\" + strings.Join(GetValuesPlaceholders(fieldsToInsert), \", \") + \")\"\n"
-	t += "	res, err := execCore(nil, nil, q, x.GetFieldsValues(fieldsToInsert)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBInsertCtx(ctx context.Context, params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToInsert := Fields\n"
-	t += "	if params != nil && len(params.Insert) > 0 { fieldsToInsert = params.Insert }\n"
-	t += "	q := \"INSERT INTO \" + FQTN + \" (\" + strings.Join(GetQualifiedFields(fieldsToInsert), \", \") + \") VALUES (\" + strings.Join(GetValuesPlaceholders(fieldsToInsert), \", \") + \")\"\n"
-	t += "	res, err := execCore(ctx, nil, q, x.GetFieldsValues(fieldsToInsert)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBInsertTx(tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToInsert := Fields\n"
-	t += "	if params != nil && len(params.Insert) > 0 { fieldsToInsert = params.Insert }\n"
-	t += "	q := \"INSERT INTO \" + FQTN + \" (\" + strings.Join(GetQualifiedFields(fieldsToInsert), \", \") + \") VALUES (\" + strings.Join(GetValuesPlaceholders(fieldsToInsert), \", \") + \")\"\n"
-	t += "	res, err := execCore(nil, tx, q, x.GetFieldsValues(fieldsToInsert)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBInsertCtxTx(ctx context.Context, tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToInsert := Fields\n"
-	t += "	if params != nil && len(params.Insert) > 0 { fieldsToInsert = params.Insert }\n"
-	t += "	q := \"INSERT INTO \" + FQTN + \" (\" + strings.Join(GetQualifiedFields(fieldsToInsert), \", \") + \") VALUES (\" + strings.Join(GetValuesPlaceholders(fieldsToInsert), \", \") + \")\"\n"
-	t += "	res, err := execCore(ctx, tx, q, x.GetFieldsValues(fieldsToInsert)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
+	t += variantBlocks("(x *Entity) DBInsert", paramsDecl, "*QueryResult", func(ctxTx string) string {
+		s := "	fieldsToInsert := Fields\n"
+		s += "	if params != nil && len(params.Insert) > 0 { fieldsToInsert = params.Insert }\n"
+		s += "	q := \"INSERT INTO \" + FQTN + \" (\" + strings.Join(GetQualifiedFields(fieldsToInsert), \", \") + \") VALUES (\" + strings.Join(GetValuesPlaceholders(fieldsToInsert), \", \") + \")\"\n"
+		s += "	res, err := execCore(" + ctxTx + ", q, x.GetFieldsValues(fieldsToInsert)...)\n"
+		s += "	return &QueryResult{Result: res, Error: err}\n"
+		return s
+	})
 
 	// DELETE with WHERE (AND conditions)
-	t += "func (x *Entity) DBDelete(params *QueryParams) *QueryResult {\n"
-	t += "	whereFields := Fields\n"
-	t += "	if params != nil && len(params.Where) > 0 { whereFields = params.Where }\n"
-	t += "	q := \"DELETE FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ?\"\n"
-	t += "	res, err := execCore(nil, nil, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBDeleteCtx(ctx context.Context, params *QueryParams) *QueryResult {\n"
-	t += "	whereFields := Fields\n"
-	t += "	if params != nil && len(params.Where) > 0 { whereFields = params.Where }\n"
-	t += "	q := \"DELETE FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ?\"\n"
-	t += "	res, err := execCore(ctx, nil, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBDeleteTx(tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	whereFields := Fields\n"
-	t += "	if params != nil && len(params.Where) > 0 { whereFields = params.Where }\n"
-	t += "	q := \"DELETE FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ?\"\n"
-	t += "	res, err := execCore(nil, tx, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBDeleteCtxTx(ctx context.Context, tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	whereFields := Fields\n"
-	t += "	if params != nil && len(params.Where) > 0 { whereFields = params.Where }\n"
-	t += "	q := \"DELETE FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ?\"\n"
-	t += "	res, err := execCore(ctx, tx, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
+	t += variantBlocks("(x *Entity) DBDelete", paramsDecl, "*QueryResult", func(ctxTx string) string {
+		s := "	whereFields := Fields\n"
+		s += "	if params != nil && len(params.Where) > 0 { whereFields = params.Where }\n"
+		s += "	q := \"DELETE FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ?\"\n"
+		s += "	res, err := execCore(" + ctxTx + ", q, x.GetFieldsValues(whereFields)...)\n"
+		s += "	return &QueryResult{Result: res, Error: err}\n"
+		return s
+	})
 
 	// UPDATE with SET and WHERE (AND conditions)
-	t += "func (x *Entity) DBUpdate(params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil || len(params.Update) == 0 || len(params.Where) == 0 {\n"
-	t += "		return &QueryResult{Error: errs.ErrUpdateParamsRequired}\n"
-	t += "	}\n"
-	t += "	q := \"UPDATE \" + FQTN + \" SET \" + strings.Join(GetQualifiedPlaceholders(params.Update), \", \") + \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "	vals := append(x.GetFieldsValues(params.Update), x.GetFieldsValues(params.Where)...)\n"
-	t += "	res, err := execCore(nil, nil, q, vals...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBUpdateCtx(ctx context.Context, params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil || len(params.Update) == 0 || len(params.Where) == 0 {\n"
-	t += "		return &QueryResult{Error: errs.ErrUpdateParamsRequired}\n"
-	t += "	}\n"
-	t += "	q := \"UPDATE \" + FQTN + \" SET \" + strings.Join(GetQualifiedPlaceholders(params.Update), \", \") + \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "	vals := append(x.GetFieldsValues(params.Update), x.GetFieldsValues(params.Where)...)\n"
-	t += "	res, err := execCore(ctx, nil, q, vals...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBUpdateTx(tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil || len(params.Update) == 0 || len(params.Where) == 0 {\n"
-	t += "		return &QueryResult{Error: errs.ErrUpdateParamsRequired}\n"
-	t += "	}\n"
-	t += "	q := \"UPDATE \" + FQTN + \" SET \" + strings.Join(GetQualifiedPlaceholders(params.Update), \", \") + \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "	vals := append(x.GetFieldsValues(params.Update), x.GetFieldsValues(params.Where)...)\n"
-	t += "	res, err := execCore(nil, tx, q, vals...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBUpdateCtxTx(ctx context.Context, tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil || len(params.Update) == 0 || len(params.Where) == 0 {\n"
-	t += "		return &QueryResult{Error: errs.ErrUpdateParamsRequired}\n"
-	t += "	}\n"
-	t += "	q := \"UPDATE \" + FQTN + \" SET \" + strings.Join(GetQualifiedPlaceholders(params.Update), \", \") + \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "	vals := append(x.GetFieldsValues(params.Update), x.GetFieldsValues(params.Where)...)\n"
-	t += "	res, err := execCore(ctx, tx, q, vals...)\n"
-	t += "	return &QueryResult{Result: res, Error: err}\n"
-	t += "}\n\n"
+	t += variantBlocks("(x *Entity) DBUpdate", paramsDecl, "*QueryResult", func(ctxTx string) string {
+		s := "	if params == nil || len(params.Update) == 0 || len(params.Where) == 0 {\n"
+		s += "		return &QueryResult{Error: errs.ErrUpdateParamsRequired}\n"
+		s += "	}\n"
+		s += "	q := \"UPDATE \" + FQTN + \" SET \" + strings.Join(GetQualifiedPlaceholders(params.Update), \", \") + \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
+		s += "	vals := append(x.GetFieldsValues(params.Update), x.GetFieldsValues(params.Where)...)\n"
+		s += "	res, err := execCore(" + ctxTx + ", q, vals...)\n"
+		s += "	return &QueryResult{Result: res, Error: err}\n"
+		return s
+	})
 
 	// SELECT with optional WHERE and custom fields
-	t += "func (x *Entity) DBSelect(params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToSelect := Fields\n"
-	t += "	if params != nil && len(params.Select) > 0 { fieldsToSelect = params.Select }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN\n"
-	t += "	var args []any\n"
-	t += "	if params != nil && len(params.Where) > 0 {\n"
-	t += "		q += \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "		args = x.GetFieldsValues(params.Where)\n"
-	t += "	}\n"
-	t += "	entities, err := queryCore(nil, nil, fieldsToSelect, q, args...)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBSelectCtx(ctx context.Context, params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToSelect := Fields\n"
-	t += "	if params != nil && len(params.Select) > 0 { fieldsToSelect = params.Select }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN\n"
-	t += "	var args []any\n"
-	t += "	if params != nil && len(params.Where) > 0 {\n"
-	t += "		q += \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "		args = x.GetFieldsValues(params.Where)\n"
-	t += "	}\n"
-	t += "	entities, err := queryCore(ctx, nil, fieldsToSelect, q, args...)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBSelectTx(tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToSelect := Fields\n"
-	t += "	if params != nil && len(params.Select) > 0 { fieldsToSelect = params.Select }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN\n"
-	t += "	var args []any\n"
-	t += "	if params != nil && len(params.Where) > 0 {\n"
-	t += "		q += \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "		args = x.GetFieldsValues(params.Where)\n"
-	t += "	}\n"
-	t += "	entities, err := queryCore(nil, tx, fieldsToSelect, q, args...)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBSelectCtxTx(ctx context.Context, tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	fieldsToSelect := Fields\n"
-	t += "	if params != nil && len(params.Select) > 0 { fieldsToSelect = params.Select }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN\n"
-	t += "	var args []any\n"
-	t += "	if params != nil && len(params.Where) > 0 {\n"
-	t += "		q += \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
-	t += "		args = x.GetFieldsValues(params.Where)\n"
-	t += "	}\n"
-	t += "	entities, err := queryCore(ctx, tx, fieldsToSelect, q, args...)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
+	t += variantBlocks("(x *Entity) DBSelect", paramsDecl, "*QueryResult", func(ctxTx string) string {
+		s := "	fieldsToSelect := Fields\n"
+		s += "	if params != nil && len(params.Select) > 0 { fieldsToSelect = params.Select }\n"
+		s += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN\n"
+		s += "	var args []any\n"
+		s += "	if params != nil && len(params.Where) > 0 {\n"
+		s += "		q += \" WHERE \" + strings.Join(GetQualifiedFields(params.Where), \" = ? AND \") + \" = ?\"\n"
+		s += "		args = x.GetFieldsValues(params.Where)\n"
+		s += "	}\n"
+		s += "	entities, err := queryCore(" + ctxTx + ", fieldsToSelect, q, args...)\n"
+		s += "	return &QueryResult{Entities: entities, Error: err}\n"
+		return s
+	})
 
 	// SelectAll - convenience function for selecting all rows with all fields
-	t += "func DBSelectAll() *QueryResult {\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(Fields), \", \") + \" FROM \" + FQTN\n"
-	t += "	entities, err := queryCore(nil, nil, Fields, q)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
-	t += "func DBSelectAllCtx(ctx context.Context) *QueryResult {\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(Fields), \", \") + \" FROM \" + FQTN\n"
-	t += "	entities, err := queryCore(ctx, nil, Fields, q)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
-	t += "func DBSelectAllTx(tx *sql.Tx) *QueryResult {\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(Fields), \", \") + \" FROM \" + FQTN\n"
-	t += "	entities, err := queryCore(nil, tx, Fields, q)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
-	t += "func DBSelectAllCtxTx(ctx context.Context, tx *sql.Tx) *QueryResult {\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(Fields), \", \") + \" FROM \" + FQTN\n"
-	t += "	entities, err := queryCore(ctx, tx, Fields, q)\n"
-	t += "	return &QueryResult{Entities: entities, Error: err}\n"
-	t += "}\n\n"
+	t += variantBlocks("DBSelectAll", nil, "*QueryResult", func(ctxTx string) string {
+		s := "	q := \"SELECT \" + strings.Join(GetQualifiedFields(Fields), \", \") + \" FROM \" + FQTN\n"
+		s += "	entities, err := queryCore(" + ctxTx + ", Fields, q)\n"
+		s += "	return &QueryResult{Entities: entities, Error: err}\n"
+		return s
+	})
 
 	//Exists - flexible: Select controls returned fields, Where controls filter
-	t += "func (x *Entity) DBExists(params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil {\n"
-	t += "		return &QueryResult{Error: errs.ErrExistsParamsRequired, Exists: false}\n"
-	t += "	}\n"
-	t += "	fieldsToSelect := params.Select\n"
-	t += "	if len(fieldsToSelect) == 0 { fieldsToSelect = Fields }\n"
-	t += "	whereFields := params.Where\n"
-	t += "	if len(whereFields) == 0 { whereFields = Fields }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ? LIMIT 1\"\n"
-	t += "	entities, err := queryCore(nil, nil, fieldsToSelect, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	if err != nil { return &QueryResult{Error: err, Exists: false} }\n"
-	t += "	if len(entities) == 0 { return &QueryResult{Exists: false} }\n"
-	t += "	*x = *entities[0]\n"
-	t += "	return &QueryResult{Exists: true}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBExistsCtx(ctx context.Context, params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil {\n"
-	t += "		return &QueryResult{Error: errs.ErrExistsParamsRequired, Exists: false}\n"
-	t += "	}\n"
-	t += "	fieldsToSelect := params.Select\n"
-	t += "	if len(fieldsToSelect) == 0 { fieldsToSelect = Fields }\n"
-	t += "	whereFields := params.Where\n"
-	t += "	if len(whereFields) == 0 { whereFields = Fields }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ? LIMIT 1\"\n"
-	t += "	entities, err := queryCore(ctx, nil, fieldsToSelect, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	if err != nil { return &QueryResult{Error: err, Exists: false} }\n"
-	t += "	if len(entities) == 0 { return &QueryResult{Exists: false} }\n"
-	t += "	*x = *entities[0]\n"
-	t += "	return &QueryResult{Exists: true}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBExistsTx(tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil {\n"
-	t += "		return &QueryResult{Error: errs.ErrExistsParamsRequired, Exists: false}\n"
-	t += "	}\n"
-	t += "	fieldsToSelect := params.Select\n"
-	t += "	if len(fieldsToSelect) == 0 { fieldsToSelect = Fields }\n"
-	t += "	whereFields := params.Where\n"
-	t += "	if len(whereFields) == 0 { whereFields = Fields }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ? LIMIT 1\"\n"
-	t += "	entities, err := queryCore(nil, tx, fieldsToSelect, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	if err != nil { return &QueryResult{Error: err, Exists: false} }\n"
-	t += "	if len(entities) == 0 { return &QueryResult{Exists: false} }\n"
-	t += "	*x = *entities[0]\n"
-	t += "	return &QueryResult{Exists: true}\n"
-	t += "}\n\n"
-	t += "func (x *Entity) DBExistsCtxTx(ctx context.Context, tx *sql.Tx, params *QueryParams) *QueryResult {\n"
-	t += "	if params == nil {\n"
-	t += "		return &QueryResult{Error: errs.ErrExistsParamsRequired, Exists: false}\n"
-	t += "	}\n"
-	t += "	fieldsToSelect := params.Select\n"
-	t += "	if len(fieldsToSelect) == 0 { fieldsToSelect = Fields }\n"
-	t += "	whereFields := params.Where\n"
-	t += "	if len(whereFields) == 0 { whereFields = Fields }\n"
-	t += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ? LIMIT 1\"\n"
-	t += "	entities, err := queryCore(ctx, tx, fieldsToSelect, q, x.GetFieldsValues(whereFields)...)\n"
-	t += "	if err != nil { return &QueryResult{Error: err, Exists: false} }\n"
-	t += "	if len(entities) == 0 { return &QueryResult{Exists: false} }\n"
-	t += "	*x = *entities[0]\n"
-	t += "	return &QueryResult{Exists: true}\n"
-	t += "}\n\n"
+	t += variantBlocks("(x *Entity) DBExists", paramsDecl, "*QueryResult", func(ctxTx string) string {
+		s := "	if params == nil {\n"
+		s += "		return &QueryResult{Error: errs.ErrExistsParamsRequired, Exists: false}\n"
+		s += "	}\n"
+		s += "	fieldsToSelect := params.Select\n"
+		s += "	if len(fieldsToSelect) == 0 { fieldsToSelect = Fields }\n"
+		s += "	whereFields := params.Where\n"
+		s += "	if len(whereFields) == 0 { whereFields = Fields }\n"
+		s += "	q := \"SELECT \" + strings.Join(GetQualifiedFields(fieldsToSelect), \", \") + \" FROM \" + FQTN + \" WHERE \" + strings.Join(GetQualifiedFields(whereFields), \" = ? AND \") + \" = ? LIMIT 1\"\n"
+		s += "	entities, err := queryCore(" + ctxTx + ", fieldsToSelect, q, x.GetFieldsValues(whereFields)...)\n"
+		s += "	if err != nil { return &QueryResult{Error: err, Exists: false} }\n"
+		s += "	if len(entities) == 0 { return &QueryResult{Exists: false} }\n"
+		s += "	*x = *entities[0]\n"
+		s += "	return &QueryResult{Exists: true}\n"
+		return s
+	})
 
 	return t
 }
@@ -642,117 +415,29 @@ func GetNamedQueryFunctions(nqs []structs.NamedQuery) string {
 	t := ""
 
 	for _, nq := range nqs {
-		mode := strings.ToLower(nq.Mode)
-		if mode == "" {
-			mode = "many"
+		if len(nq.Rows) > 0 {
+			t += getRowsQueryFunctions(nq, execRowsName(nq.Name), "*Entity", "QueryResult")
+			continue
 		}
-		hasParams := strings.Contains(nq.Query, "?")
-
-		fieldsLit := "nil"
-		if mode != "exec" {
-			fs := make([]string, 0, len(nq.Returns))
-			for _, r := range nq.Returns {
-				fs = append(fs, "Field"+db.NormalizeString(r))
-			}
-			fieldsLit = "[]string{" + strings.Join(fs, ",") + "}"
+		mode := util.NormalizeResultMode(nq.Mode)
+		lookup := "q := " + queryLookup(nq.Name) + "; "
+		fields := "[]string{" + util.JoinMap(nq.Returns, ",", fieldConst) + "}"
+		var extra []string
+		params := "" // the arguments after q.Query
+		if util.HasPlaceholder(nq.Query) {
+			extra, params = paramsDecl, ", params.Params..."
 		}
 
-		// Helper to build function parameters
-		buildParams := func(withCtx, withTx bool) string {
-			var ps []string
-			if withCtx {
-				ps = append(ps, "ctx context.Context")
+		t += variantFuncs(wrapperName(nq.Name, mode), extra, "*QueryResult", func(ctxTx string) string {
+			switch mode {
+			case conf.ResultModeExec:
+				return lookup + "res, err := execCore(" + ctxTx + ", q.Query" + params + "); return &QueryResult{Result: res, Error: err}"
+			case conf.ResultModeOne:
+				return lookup + "entity, err := queryOneCore(" + ctxTx + ", " + fields + ", q.Query" + params + "); return &QueryResult{Entity: entity, Error: err, Exists: entity != nil}"
+			default: // many
+				return lookup + "entities, err := queryCore(" + ctxTx + ", " + fields + ", q.Query" + params + "); return &QueryResult{Entities: entities, Error: err}"
 			}
-			if withTx {
-				ps = append(ps, "tx *sql.Tx")
-			}
-			if hasParams {
-				ps = append(ps, "params *QueryParams")
-			}
-			if len(ps) == 0 {
-				return "()"
-			}
-			return "(" + strings.Join(ps, ", ") + ")"
-		}
-
-		switch mode {
-		case "exec":
-			// core via execCore
-			t += "func Exec" + nq.Name + buildParams(false, false) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; res, err := execCore(nil, nil, q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Result: res, Error: err} }\n"
-
-			t += "func Exec" + nq.Name + "Ctx" + buildParams(true, false) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; res, err := execCore(ctx, nil, q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Result: res, Error: err} }\n"
-
-			t += "func Exec" + nq.Name + "Tx" + buildParams(false, true) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; res, err := execCore(nil, tx, q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Result: res, Error: err} }\n"
-
-			t += "func Exec" + nq.Name + "CtxTx" + buildParams(true, true) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; res, err := execCore(ctx, tx, q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Result: res, Error: err} }\n\n"
-
-		case "one":
-			// core uses queryOneCore for efficiency
-			t += "func Query" + nq.Name + buildParams(false, false) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entity, err := queryOneCore(nil, nil, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entity: entity, Error: err, Exists: entity != nil} }\n"
-
-			t += "func Query" + nq.Name + "Ctx" + buildParams(true, false) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entity, err := queryOneCore(ctx, nil, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entity: entity, Error: err, Exists: entity != nil} }\n"
-
-			t += "func Query" + nq.Name + "Tx" + buildParams(false, true) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entity, err := queryOneCore(nil, tx, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entity: entity, Error: err, Exists: entity != nil} }\n"
-
-			t += "func Query" + nq.Name + "CtxTx" + buildParams(true, true) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entity, err := queryOneCore(ctx, tx, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entity: entity, Error: err, Exists: entity != nil} }\n\n"
-
-		default: // many
-			t += "func Query" + nq.Name + buildParams(false, false) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entities, err := queryCore(nil, nil, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entities: entities, Error: err} }\n"
-
-			t += "func Query" + nq.Name + "Ctx" + buildParams(true, false) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entities, err := queryCore(ctx, nil, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entities: entities, Error: err} }\n"
-
-			t += "func Query" + nq.Name + "Tx" + buildParams(false, true) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entities, err := queryCore(nil, tx, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entities: entities, Error: err} }\n"
-
-			t += "func Query" + nq.Name + "CtxTx" + buildParams(true, true) + " *QueryResult { q := queries[\"" + nq.Name + "\"]; entities, err := queryCore(ctx, tx, " + fieldsLit + ", q.Query"
-			if hasParams {
-				t += ", params.Params..."
-			}
-			t += "); return &QueryResult{Entities: entities, Error: err} }\n\n"
-		}
+		})
 	}
 
 	return t

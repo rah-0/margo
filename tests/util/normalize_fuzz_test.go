@@ -1,4 +1,4 @@
-package db_test
+package util_test
 
 import (
 	"strings"
@@ -6,7 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/rah-0/margo/db"
+	"github.com/rah-0/margo/util"
 )
 
 func FuzzNormalizeString(f *testing.F) {
@@ -20,7 +20,7 @@ func FuzzNormalizeString(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, input string) {
-		got := db.NormalizeString(input)
+		got := util.NormalizeString(input)
 		if !utf8.ValidString(got) {
 			t.Fatalf("NormalizeString(%q) returned invalid UTF-8: %q", input, got)
 		}
@@ -49,7 +49,7 @@ func FuzzNormalizeString(f *testing.F) {
 		if index != len(output) {
 			t.Fatalf("NormalizeString(%q) added runes: %q", input, got)
 		}
-		if repeated := db.NormalizeString(input); repeated != got {
+		if repeated := util.NormalizeString(input); repeated != got {
 			t.Fatalf("NormalizeString(%q) changed between calls: %q then %q", input, got, repeated)
 		}
 	})

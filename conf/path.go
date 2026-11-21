@@ -35,10 +35,10 @@ func ValidatePaths(outputPath, queriesPath, migrationsPath string) error {
 		}
 		info, err := os.Stat(input.path)
 		if err != nil {
-			return fmt.Errorf("%w: %q: %w", input.invalid, input.path, err)
+			return fmt.Errorf(errs.FmtWrapQuotedCause, input.invalid, input.path, err)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("%w: %q", input.notDir, input.path)
+			return fmt.Errorf(errs.FmtWrapQuoted, input.notDir, input.path)
 		}
 	}
 	return nil
@@ -57,17 +57,17 @@ func ValidateOutputPath(outputPath string) error {
 		info, err := os.Stat(path)
 		if err == nil {
 			if !info.IsDir() {
-				return fmt.Errorf("%w: %q", errs.ErrOutputPathNotDir, path)
+				return fmt.Errorf(errs.FmtWrapQuoted, errs.ErrOutputPathNotDir, path)
 			}
 			return nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("%w: %q: %w", errs.ErrOutputPathInvalid, outputPath, err)
+			return fmt.Errorf(errs.FmtWrapQuotedCause, errs.ErrOutputPathInvalid, outputPath, err)
 		}
 		if _, linkErr := os.Lstat(path); linkErr == nil {
-			return fmt.Errorf("%w: dangling symbolic link %q", errs.ErrOutputPathInvalid, path)
+			return fmt.Errorf(errs.FmtDanglingSymbolicLink, errs.ErrOutputPathInvalid, path)
 		} else if !errors.Is(linkErr, os.ErrNotExist) {
-			return fmt.Errorf("%w: %q: %w", errs.ErrOutputPathInvalid, outputPath, linkErr)
+			return fmt.Errorf(errs.FmtWrapQuotedCause, errs.ErrOutputPathInvalid, outputPath, linkErr)
 		}
 
 		// Split preserves dots and symlinks; filepath.Dir would clean them away.
@@ -80,7 +80,7 @@ func ValidateOutputPath(outputPath string) error {
 			parent = "."
 		}
 		if parent == path {
-			return fmt.Errorf("%w: %q: %w", errs.ErrOutputPathInvalid, outputPath, err)
+			return fmt.Errorf(errs.FmtWrapQuotedCause, errs.ErrOutputPathInvalid, outputPath, err)
 		}
 		path = parent
 	}
