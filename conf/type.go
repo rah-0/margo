@@ -11,3 +11,7 @@ const (
 	SQLKeywordValues = "VALUES"
 	SQLKeywordValue  = "VALUE"
 )
+
+// EntityType is the generated struct of one table row, declared in the
+// package of each table.
+const EntityType = "Entity"

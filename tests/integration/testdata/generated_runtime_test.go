@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -467,6 +468,92 @@ func TestQueryCountBigNumbers(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("expected 1 row with NULL BigNumber, got: %d", count)
+	}
+}
+
+// animalNames reads the rows of every query whose -- ResultType is
+// AnimalLength.
+func animalNames(rows []*generated.AnimalLength) []string {
+	names := make([]string, 0, len(rows))
+	for _, row := range rows {
+		names = append(names, row.AnimalLength+" "+row.Animal)
+	}
+	return names
+}
+
+func TestQueryResultTypeShared(t *testing.T) {
+	resetTables(t)
+	uuid := testUUID()
+	for _, row := range []*Alpha.Entity{{Uuid: uuid, Animal: "fox"}, {Uuid: testUUID(), Animal: "ape"}, {Uuid: testUUID(), Animal: "tiger"}} {
+		if result := row.DBInsert(Alpha.NewQueryParams().WithInsert(Alpha.FieldUuid, Alpha.FieldAnimal)); result.Error != nil {
+			t.Fatal(result.Error)
+		}
+	}
+	params := generated.NewQueryParams().WithParams("none")
+	ascending := generated.QueryAnimalLengthsByAnimalAsc(params)
+	descending := generated.QueryAnimalLengthsByAnimalDescCtx(t.Context(), params)
+	if ascending.Error != nil || descending.Error != nil {
+		t.Fatalf("shared type queries: %v, %v", ascending.Error, descending.Error)
+	}
+	if got, want := animalNames(ascending.Entities), []string{"3 ape", "3 fox", "5 tiger"}; !slices.Equal(got, want) {
+		t.Errorf("ascending rows = %q, want %q", got, want)
+	}
+	if got, want := animalNames(descending.Entities), []string{"5 tiger", "3 fox", "3 ape"}; !slices.Equal(got, want) {
+		t.Errorf("descending rows = %q, want %q", got, want)
+	}
+
+	one := generated.QueryAnimalLengthByUuid(generated.NewQueryParams().WithParams(uuid))
+	if one.Error != nil || !one.Exists {
+		t.Fatalf("shared type one query: exists=%t err=%v", one.Exists, one.Error)
+	}
+	// NULL reads as "", as in every generated struct.
+	if want := (generated.AnimalLength{AnimalLength: "3", Animal: "fox"}); *one.Entity != want {
+		t.Errorf("one row = %+v, want %+v", *one.Entity, want)
+	}
+	none := generated.QueryAnimalLengthByUuid(generated.NewQueryParams().WithParams(testUUID()))
+	if none.Error != nil || none.Exists || none.Entity != nil {
+		t.Errorf("one query without a row: %+v", none)
+	}
+	for got, want := range map[string]string{
+		generated.NameAnimalLength: "AnimalLength",
+		generated.NameAnimal:       "Animal",
+		generated.NameTestField:    "TestField",
+	} {
+		assertField(t, "Name constant", got, want)
+	}
+}
+
+func TestQueryResultTypeTable(t *testing.T) {
+	resetTables(t)
+	row := &Alpha.Entity{
+		Uuid:        testUUID(),
+		FirstInsert: "2025-06-30 12:00:00",
+		LastUpdate:  "2025-06-30 13:00:00",
+		Animal:      "cat",
+		BigNumber:   "12345",
+		TestField:   "recent",
+	}
+	if result := row.DBInsert(Alpha.NewQueryParams().WithInsert(Alpha.Fields...)); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	stored := Alpha.DBSelectAll()
+	if stored.Error != nil || len(stored.Entities) != 1 {
+		t.Fatalf("read inserted row: %d rows, err=%v", len(stored.Entities), stored.Error)
+	}
+
+	full := generated.QueryAlphaByAnimalAsc()
+	if full.Error != nil || len(full.Entities) != 1 {
+		t.Fatalf("query returning every column: %d rows, err=%v", len(full.Entities), full.Error)
+	}
+	if got, want := full.Entities[0], stored.Entities[0]; *got != *want {
+		t.Errorf("row of every column = %+v, want %+v", *got, *want)
+	}
+	partial := generated.QueryAlphaAnimalByUuid(generated.NewQueryParams().WithParams(row.Uuid))
+	if partial.Error != nil || !partial.Exists {
+		t.Fatalf("query returning some columns: exists=%t err=%v", partial.Exists, partial.Error)
+	}
+	if want := (Alpha.Entity{Animal: "cat", TestField: "recent"}); *partial.Entity != want {
+		t.Errorf("row of some columns = %+v, want %+v with the other fields empty", *partial.Entity, want)
 	}
 }
 

@@ -18,7 +18,7 @@ has not been verified. For versioned migration notes, see
 
 [Quick start](#quick-start) · [Go package](#go-package) · [Migrations](#migrations) ·
 [Generated code](#using-generated-code) · [Custom SQL](#custom-sql) ·
-[CLI reference](#cli-reference) · [Testing](tests/README.md) ·
+[CLI reference](#cli-reference) · [Examples](examples/README.md) · [Testing](tests/README.md) ·
 [Benchmarks](BENCHMARKS.md)
 
 ## Quick start
@@ -83,29 +83,17 @@ and concurrent runs need separate output directories.
 needed at runtime:
 
 ```go
-import (
-    "os"
-
-    "github.com/rah-0/margo/runner"
-    "github.com/rah-0/margo/structs"
-
-    "example.com/app/migrations" // declares Files with //go:embed *.sql
-)
-
 err := runner.Run(ctx, runner.Options{
-    Connection: &structs.ConnectionOptions{
-        User:     "app",
-        Password: password,
-        Host:     "127.0.0.1",
-        Database: "app",
-    },
+    Connection: &structs.ConnectionOptions{User: "app", Password: password, Host: "127.0.0.1", Database: "app"},
     OutputPath: "./generated", // Omit to only migrate.
     Inputs: runner.Inputs{
-        Migrations: migrations.Files,      // Optional.
+        Migrations: migrations.Files,      // Optional; here an embed.FS.
         Queries:    os.DirFS("./queries"), // Optional; requires OutputPath.
     },
 })
 ```
+
+See the [generate example](examples/generate/main.go) for a complete program.
 
 - **Connection:** MarGO opens and closes connections from `Connection` (`Port`
   defaults to 3306) and creates a missing database when migrations run.
@@ -120,28 +108,16 @@ err := runner.Run(ctx, runner.Options{
 
 `migrate.Run(ctx, migrate.Options{DB: database, FS: files})` runs migrations
 alone on your pool, with the same pool requirements, and leaves it open.
-`query.Load(ctx, source)` parses a query directory;
-`query.CheckMapAsTables(queries, tables)` and `query.Verify(ctx, db, queries)`
-run the [query checks](#query-checks) on the result. Validation, migration, and query errors wrap sentinels from
+`query.Load`, the `query.Check…` functions, and `query.Verify` parse a query
+directory and run the [query checks](#query-checks) without generating code.
+Validation, migration, and query errors wrap sentinels from
 `github.com/rah-0/margo/errs`; match them with `errors.Is`.
 
 ## Migrations
 
 Put one SQL file per version directly in the migrations directory. Keep
 migrations and queries in separate directories; each input reads every `.sql`
-file at its root.
-
-```sql
--- 0001_users.sql
-CREATE TABLE IF NOT EXISTS users (
-    id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
-    name VARCHAR(255) NOT NULL
-);
-
--- 0002_email.sql
-ALTER TABLE users
-    ADD COLUMN IF NOT EXISTS email VARCHAR(255) NOT NULL DEFAULT '';
-```
+file at its root. See the [example migrations](examples/app/migrations).
 
 - Name files `<version>_<name>.sql`: a positive version, then a name of ASCII
   letters, digits, `_`, or `-` that starts with a letter or digit.
@@ -174,48 +150,23 @@ Open a `database/sql` pool with a registered MySQL driver and pass it once to
 the generated database package's `SetDB` before calling any generated function;
 every table package uses that pool, and `GetDB()` returns it (`nil` if unset).
 
-CRUD operations take values from the entity. `NewQueryParams()` with the
-`Field…` constants chooses columns; `WithWhere` compares the listed fields with
-the entity's values, joined with `AND`:
+Each table package has insert, select, update, delete, exists, select-all, and
+truncate operations. They take values from the entity, and `NewQueryParams()`
+with the `Field…` constants chooses columns:
 
 ```go
-import (
-    appdb "example.com/app/generated/App"
-    users "example.com/app/generated/App/Users"
-)
-
-if err := appdb.SetDB(database); err != nil {
-    return err
-}
-
-user := &users.Entity{Name: "Ada"}
-result := user.DBSelectCtx(ctx, users.NewQueryParams().
+result := (&users.Entity{Name: "Ada"}).DBSelectCtx(ctx, users.NewQueryParams().
     WithSelect(users.FieldId, users.FieldName).
     WithWhere(users.FieldName))
-if result.Error != nil {
-    return result.Error
-}
-for _, match := range result.Entities {
-    fmt.Println(match.Id, match.Name)
-}
 ```
+
+Check a result's `Error` first; reads fill `Entities` and writes fill `Result`
+(`sql.Result`). See the [CRUD example](examples/crud/README.md) for every
+operation and its defaults.
 
 The `Name…` constants hold the entity's field names, which are also its JSON
 names, for example to report which field of a request is invalid. Query
 parameters accept only the `Field…` constants.
-
-| Operation | Behavior |
-| --- | --- |
-| `entity.DBInsert(params)` | Inserts columns from `WithInsert`, all by default; omit columns that should receive database defaults. |
-| `entity.DBUpdate(params)` | Requires both `WithUpdate` and `WithWhere`. |
-| `entity.DBDelete(params)` | Deletes rows matching `WithWhere`; defaults to matching all columns. |
-| `entity.DBSelect(params)` | Uses `WithSelect` and `WithWhere`; defaults to all columns and no filter. |
-| `entity.DBExists(params)` | Requires non-nil params. Selects and filters on all columns unless specified; on a match, replaces the receiver with the selected values and sets `Exists`. |
-| `users.DBSelectAll()` | Reads every row and column. |
-| `users.DBTruncate()` | Truncates the table. |
-
-Check a result's `Error` first; reads fill `Entities` and writes fill `Result`
-(`sql.Result`).
 
 ### Contexts and transactions
 
@@ -267,6 +218,7 @@ rules and are removed from the generated SQL, except executable comments
 | --- | --- |
 | `-- Returns: id name` | Required for `many` and `one`. Lists fields in the exact order of the SQL result columns. |
 | `-- ResultMode: many` | `many` (default), `one`, or `exec`. |
+| `-- ResultType: Users` | `many` and `one` only. Names the type of the returned rows; see [Result types](#result-types). |
 | `-- MapAs: users` | Uses an existing table's package and `Entity`. The table name must match exactly, and `Returns` and `Rows` names must be exact column names. |
 | `-- Params: id` | Documentation only; it does not control generated parameters. |
 | `-- Rows: id name` | `exec` only. The function takes a slice of rows; see [Multi-row writes](#multi-row-writes). |
@@ -282,15 +234,15 @@ rows, while standalone queries read the first.
 
 Without `MapAs`, the function lives in the database package (`App/queries.go`)
 with its own result types, whose string fields are named after the `Returns`
-names; those must become distinct exported Go identifiers.
+names; those must become distinct exported Go identifiers. Queries can also
+[share a result type](#result-types).
 
 A query with `?` placeholders takes a non-nil `*QueryParams` from its package's
 `NewQueryParams().WithParams(...)`, with values in placeholder order; queries
 without `?` take none.
 
-See the [SQL examples](tests/integration/testdata/queries) and
-[generated-code usage examples](tests/integration/testdata/generated_runtime_test.go)
-for more.
+See the [example queries](examples/app/queries) and the code
+[generated from them](examples/app/generated/App/queries.go).
 
 ### Query checks
 
@@ -301,45 +253,43 @@ confirms that the database counts the same `?` placeholders as MarGO, and, for
 columns, so list them in result-column order. Statements that cannot run that
 way, such as `CALL` or `SELECT ... FOR UPDATE`, skip the column check. Every
 table a query uses must exist when MarGO generates, and the database user needs
-the privileges the queries use. Invalid queries fail with a
+the privileges the queries use. Each `-- ResultType` is checked against the
+tables and the other queries. Invalid queries fail with a
 `github.com/rah-0/margo/errs` sentinel.
+
+### Result types
+
+Several queries often return the same fields, for example when they differ only
+in `ORDER BY`. By default each still gets its own row struct. `-- ResultType`
+names the row type instead, so that one function can read the rows of all of
+them:
+
+| The query returns | Tag | Row type |
+| --- | --- | --- |
+| Columns of one table | `-- ResultType: Files`, the table's Go name | The table's `Files.Entity` |
+| Computed or joined columns that other queries return too | `-- ResultType: CheckedFile`, a name of your choice | One generated `CheckedFile` struct |
+| A result that no other query returns | None | The query's own struct |
+
+All queries that name a shared type must have the same `Returns` names in the
+same order. A table's query may return only some of its columns, written as
+their exact names; the other `Entity` fields stay `""`. Shared types also get
+`Name…` constants. The functions stay in the database package; use `MapAs`
+instead to place them in the table's package.
+
+See [Result types](examples/result-types/README.md) for the SQL and generated Go
+of each case and the errors for invalid names.
 
 ### Multi-row writes
 
-Add `-- Rows` to an `exec` query to write a slice of rows in one call. Write the
-SQL for one row; MarGO sends all rows in one statement. For example,
-`queries/UpsertUsers.sql`:
+`-- Rows: id name email` on an `exec` query makes its function take a slice of
+rows and write them in one statement: `[]*Entity` with `MapAs`, otherwise a
+generated `[]*Query<Name>Row`. The SQL is written for one row, with every `?` in
+its only `VALUES` tuple.
 
-```sql
--- ResultMode: exec
--- MapAs: users
--- Rows: id name email
-INSERT INTO users (id, name, email)
-VALUES (?, ?, ?)
-ON DUPLICATE KEY UPDATE name = VALUES(name), email = VALUES(email)
-```
-
-With `MapAs`, the function takes the table's entities instead of `QueryParams`:
-
-```go
-result := users.ExecUpsertUsersCtxTx(ctx, tx, []*users.Entity{
-    {Id: "1", Name: "Ada", Email: "ada@example.com"},
-    {Id: "2", Name: "Grace"},
-})
-```
-
-Without `MapAs`, it takes `[]*Query<Name>Row`, a generated type with one string
-field per name.
-
-- `-- Rows` lists one name per `?`, in order; a name may repeat. The statement
-  must have exactly one `VALUES` tuple, holding every `?`.
-- In `ON DUPLICATE KEY UPDATE`, use `VALUES(col)`; MariaDB does not support the
-  `AS new` row alias.
-- `""` binds as an empty string, not NULL. Write `NULLIF(?, '')` to store NULL.
-- The statement must fit MariaDB's limits of 65,535 placeholders and
-  `max_allowed_packet`. Split larger inputs across calls, in one transaction
-  when they must succeed together.
-- An empty slice does nothing; a nil element panics.
+`""` binds as an empty string, not NULL, and one statement must fit MariaDB's
+limits of 65,535 placeholders and `max_allowed_packet`. See
+[Multi-row writes](examples/multi-row-writes/README.md) for examples and all
+rules.
 
 ## CLI reference
 

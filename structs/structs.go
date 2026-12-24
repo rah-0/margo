@@ -29,6 +29,10 @@ type NamedQuery struct {
 	Mode    string   // from -- ResultMode: one|many|exec; query.CheckNamedQuery rejects other values
 	MapAs   string   // from -- MapAs:
 
+	// ResultType, from -- ResultType:, is the Go name of a table whose Entity
+	// the query returns, or of a struct shared by the queries that name it.
+	ResultType string
+
 	Rows     []string // from -- Rows: one name per row-tuple placeholder
 	RowStart int      // offset of the -- Rows tuple's "(" in Query
 	RowEnd   int      // offset just past that tuple's ")"

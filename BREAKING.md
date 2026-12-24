@@ -5,6 +5,13 @@ first. Each entry compares a version with its previous release and gives the
 migration. When skipping releases, apply every intervening entry, oldest to
 newest.
 
+## v0.8.0 — compared with v0.7.1
+
+| Affected | Change | Migration |
+| --- | --- | --- |
+| Comment lines that start with `-- ResultType:` | They are read as [result type](README.md#result-types) metadata. v0.7.1 treated them as plain comments. | Reword or remove such comments. |
+| `template.GetDBFunctionsQueries` | Takes the names of all tables as its first argument. | Pass the same table names as to `GetFileContentQueries`, or `nil` when no query uses `-- ResultType`. |
+
 ## v0.7.0 — compared with v0.6.1
 
 ### Requirements

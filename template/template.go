@@ -112,9 +112,16 @@ func (r Renderer) GetConsts(rawTableName string, tfs []structs.TableField) strin
 		t += fieldConst(tf.Name) + " = " + strconv.Quote(tf.Name) + "\n"
 	}
 	t += ")\n\n"
-	t += "const (\n"
-	for _, tf := range tfs {
-		t += nameConst(tf.Name) + " = " + strconv.Quote(util.NormalizeString(tf.Name)) + "\n"
+	t += nameConsts(columnNames(tfs))
+	return t
+}
+
+// nameConsts renders a const block with one Name constant per column, which
+// holds the name of the struct field that the column becomes.
+func nameConsts(columns []string) string {
+	t := "const (\n"
+	for _, column := range columns {
+		t += nameConst(column) + " = " + strconv.Quote(util.NormalizeString(column)) + "\n"
 	}
 	t += ")\n\n"
 	return t

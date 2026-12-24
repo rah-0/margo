@@ -30,6 +30,18 @@ type verifyCase struct {
 	detail  string // text the error must hold
 }
 
+// resultTypeFailureCase is a set of query files that runner.Run rejects with
+// want, in an error whose whole text is message.
+type resultTypeFailureCase struct {
+	name    string
+	queries fstest.MapFS
+	want    error
+	message string
+	// rendering tells that the failure comes from rendering the code, not from
+	// the checks before it.
+	rendering bool
+}
+
 // verifyCases run against the test schema, with one row in alpha and in beta,
 // the verify_writes table, and the verify_write function, which inserts into
 // verify_writes.
@@ -165,6 +177,71 @@ func TestVerifyQueries(t *testing.T) {
 				assertVerifyError(t, err, tc, "Checked")
 				if after := snapshotMigrationOutput(t, module); !maps.Equal(snapshot, after) {
 					t.Error("rejected MapAs wrote output")
+				}
+			})
+		}
+	})
+
+	// Each ResultType failure stops generation before it writes queries.go,
+	// with the messages that examples/result-types/README.md documents.
+	t.Run("invalid ResultType", func(t *testing.T) {
+		const counted = "-- Returns: Animal total\n-- ResultType: AnimalCount\nSELECT `Animal`, COUNT(*) AS total FROM `alpha` GROUP BY `Animal`"
+		for _, tc := range []resultTypeFailureCase{
+			{
+				name:    "computed column with a table",
+				queries: fstest.MapFS{"Totals.sql": {Data: []byte("-- Returns: Animal total\n-- ResultType: Alpha\nSELECT `Animal`, COUNT(*) AS total FROM `alpha` GROUP BY `Animal`")}},
+				want:    errs.ErrResultTypeColumn,
+				message: `verify queries: named query "Totals": query: -- Returns name is not a column of the -- ResultType table: "total" is not in table "alpha"`,
+			},
+			{
+				name: "different Returns",
+				queries: fstest.MapFS{
+					"Counts.sql": {Data: []byte(counted)},
+					"Totals.sql": {Data: []byte("-- Returns: total\n-- ResultType: AnimalCount\nSELECT COUNT(*) AS total FROM `alpha`")},
+				},
+				want:    errs.ErrResultTypeReturns,
+				message: `verify queries: named query "Totals": query: queries that share a -- ResultType must have the same -- Returns: AnimalCount has "total" here and "Animal total" in named query "Counts"`,
+			},
+			{
+				name:    "table",
+				queries: fstest.MapFS{"Totals.sql": {Data: []byte(strings.Replace(counted, "AnimalCount", "All_types", 1))}},
+				want:    errs.ErrResultTypeConflict,
+				message: `verify queries: named query "Totals": query: -- ResultType conflicts with a name in the generated code: All_types resembles table "all_types", whose Go name is AllTypes`,
+			},
+			{
+				name:    "entity",
+				queries: fstest.MapFS{"Totals.sql": {Data: []byte(strings.Replace(counted, "AnimalCount", "Entity", 1))}},
+				want:    errs.ErrResultTypeConflict,
+				message: `verify queries: named query "Totals": query: -- ResultType conflicts with a name in the generated code: Entity, the type of every table's rows`,
+			},
+			{
+				name:      "query type",
+				queries:   fstest.MapFS{"Totals.sql": {Data: []byte(strings.Replace(counted, "AnimalCount", "QueryTotalsResult", 1))}},
+				want:      errs.ErrResultTypeConflict,
+				message:   `create queries file: named query "Totals": query: -- ResultType conflicts with a name in the generated code: QueryTotalsResult, which named query "Totals" also generates`,
+				rendering: true,
+			},
+			{
+				name:    "keyword",
+				queries: fstest.MapFS{"Totals.sql": {Data: []byte(strings.Replace(counted, "AnimalCount", "type", 1))}},
+				want:    errs.ErrResultTypeName,
+				message: `load queries: validate query file "Totals.sql": query: -- ResultType must be an exported Go identifier: "type" is a Go keyword`,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				output := filepath.Join(newMigrationOutputModule(t), "generated")
+				err := runner.Run(t.Context(), runner.Options{DB: server.DB, OutputPath: output, Inputs: runner.Inputs{Queries: tc.queries}})
+				if !errors.Is(err, tc.want) || err.Error() != tc.message {
+					t.Fatalf("Run() = %v, want %v with text %q", err, tc.want, tc.message)
+				}
+				// Rendering finds a clash with generated code, after the output
+				// directories exist but before any file does.
+				unwritten := output
+				if tc.rendering {
+					unwritten = filepath.Join(output, "MargoTest", "queries.go")
+				}
+				if _, err := os.Stat(unwritten); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("rejected ResultType wrote %s: %v", unwritten, err)
 				}
 			})
 		}

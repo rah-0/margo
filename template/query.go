@@ -21,14 +21,19 @@ import (
 // when the database name differs only in case from errs, the shared package
 // beside it, with errs.ErrTableNameDuplicate when two of tns form package
 // names that differ at most in case, with errs.ErrMapAsTable when a
-// query's MapAs is not exactly one of tns (query.CheckMapAsTables), with
+// query's MapAs is not exactly one of tns (query.CheckMapAsTables), with the
+// sentinels of query.CheckResultTypes when a ResultType is invalid, with
 // errs.ErrReturnsRequired when a general many or one query has neither Rows
 // nor Returns, with errs.ErrRowsName or errs.ErrReturnsName when the Rows or
 // Returns names of a general query do not form distinct exported Go fields,
 // with errs.ErrTableNameConflict when the package of a table has the name of
 // a declaration of queries.go, and with errs.ErrQueryNameConflict when a name
 // that a general query generates is declared twice in queries.go: by
-// queries.go itself, by a table package, or by an earlier query.
+// queries.go itself, by a table package, or by an earlier query. The type
+// that queries share by ResultType, and its Name constants, fail the same way
+// with errs.ErrResultTypeConflict. Rendering does not know the columns of
+// tables, so check a query that returns a table's Entity with
+// query.CheckResultTypeColumns first, or queries.go may not compile.
 func (r Renderer) CreateGoFileQueries(tns []string, queries []structs.NamedQuery) ([]structs.NamedQuery, error) {
 	if err := r.checkDBName(); err != nil {
 		return nil, err
@@ -43,6 +48,9 @@ func (r Renderer) CreateGoFileQueries(tns []string, queries []structs.NamedQuery
 	pathModuleOutput = path.Join(pathModuleOutput, util.NormalizeString(r.DBName))
 
 	if err := query.CheckMapAsTables(queries, tns); err != nil {
+		return nil, err
+	}
+	if err := query.CheckResultTypes(queries, tns); err != nil {
 		return nil, err
 	}
 	var general, mapped []structs.NamedQuery
@@ -78,7 +86,8 @@ func (r Renderer) GetFileContentQueries(pathModuleOutput string, tns []string, n
 	t += GetVarsQueries(nqs)
 	t += GetStructsQueries(hasCustomQueries)
 	t += GetGeneralFunctionsQueries(tns, hasCustomQueries)
-	t += GetDBFunctionsQueries(nqs)
+	t += getSharedTypes(sharedTypes(tns, nqs))
+	t += GetDBFunctionsQueries(tns, nqs)
 	if hasRowsQueries(nqs) {
 		t += getRowsFunctions()
 	}
@@ -159,7 +168,10 @@ func GetGeneralFunctionsQueries(tns []string, hasCustomQueries bool) string {
 	return t
 }
 
-func GetDBFunctionsQueries(nqs []structs.NamedQuery) string {
+// GetDBFunctionsQueries renders the result types and functions of general
+// queries nqs, where tns are all tables. It leaves out the types that queries
+// share by ResultType, which GetFileContentQueries renders once.
+func GetDBFunctionsQueries(tns []string, nqs []structs.NamedQuery) string {
 	t := ""
 
 	genCore := func(nq structs.NamedQuery, mode string, fields []string, hasParams bool, innerType string) string {
@@ -252,8 +264,8 @@ func GetDBFunctionsQueries(nqs []structs.NamedQuery) string {
 		hasParams := util.HasPlaceholder(nq.Query)
 
 		// struct for query modes - generate inner result struct if needed
-		innerType := resultInnerType(nq.Name, mode, fields)
-		if innerType != "" {
+		innerType := resultRowType(nq, tns)
+		if innerType != "" && nq.ResultType == "" {
 			t += stringStruct(innerType, fields)
 		}
 		t += getQueryResultStruct(nq.Name, mode, innerType)

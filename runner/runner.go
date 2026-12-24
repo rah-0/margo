@@ -18,8 +18,9 @@ import (
 )
 
 // Run validates input roots and the output path, acquires a connection, applies
-// migrations, loads queries, reads the tables, checks the queries against
-// them with query.CheckMapAsTables and against the database with
+// migrations, loads queries, reads the tables and their columns, checks the
+// queries against them with query.CheckMapAsTables, query.CheckResultTypes,
+// and query.CheckResultTypeColumns and against the database with
 // query.Verify, and generates bindings. A query that fails to load or to pass
 // these checks stops Run before it writes any output. With no inputs or
 // output it succeeds without any work.
@@ -84,8 +85,8 @@ func Run(ctx context.Context, opts Options) (err error) {
 			return fmt.Errorf(errs.FmtLoadQueries, err)
 		}
 	}
-	// Reading the tables creates nothing, so the queries can be checked
-	// against them before any output is written.
+	// Reading the tables and their columns creates nothing, so the queries can
+	// be checked against them before any output is written.
 	tableNames, err := db.GetDbTablesContext(ctx, conn, database)
 	if err != nil {
 		return fmt.Errorf(errs.FmtReadDatabaseTables, err)
@@ -97,6 +98,20 @@ func Run(ctx context.Context, opts Options) (err error) {
 	// otherwise fail in Verify with the less precise errs.ErrQueryPrepare.
 	if err := query.CheckMapAsTables(queries, tableNames); err != nil {
 		return fmt.Errorf(errs.FmtVerifyQueries, err)
+	}
+	if err := query.CheckResultTypes(queries, tableNames); err != nil {
+		return fmt.Errorf(errs.FmtVerifyQueries, err)
+	}
+	fields := make(map[string][]structs.TableField, len(tableNames)) // by table
+	for _, tn := range tableNames {
+		tfs, err := db.GetDbTableFieldsContext(ctx, conn, database, tn)
+		if err != nil {
+			return fmt.Errorf(errs.FmtReadTableFields, tn, err)
+		}
+		if err := query.CheckResultTypeColumns(queries, tn, tfs); err != nil {
+			return fmt.Errorf(errs.FmtVerifyQueries, err)
+		}
+		fields[tn] = tfs
 	}
 	// Fail on SQL the database rejects before any output is written.
 	if err := query.Verify(ctx, conn, queries); err != nil {
@@ -135,11 +150,6 @@ func Run(ctx context.Context, opts Options) (err error) {
 	}
 
 	for _, tn := range tableNames {
-		tfs, err := db.GetDbTableFieldsContext(ctx, conn, database, tn)
-		if err != nil {
-			return fmt.Errorf(errs.FmtReadTableFields, tn, err)
-		}
-
 		var tnqs []structs.NamedQuery
 		for _, nq := range nqs {
 			if nq.MapAs == tn {
@@ -150,7 +160,7 @@ func Run(ctx context.Context, opts Options) (err error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := renderer.CreateGoFileEntity(tn, tfs, tnqs); err != nil {
+		if err := renderer.CreateGoFileEntity(tn, fields[tn], tnqs); err != nil {
 			return fmt.Errorf(errs.FmtCreateEntityFile, tn, err)
 		}
 	}

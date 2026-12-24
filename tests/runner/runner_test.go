@@ -377,6 +377,10 @@ func TestRunGenerationSentinels(t *testing.T) {
 		// The SQL reads the missing table too, which the test server cannot
 		// prepare, so the MapAs check must come before query.Verify.
 		{name: "missing MapAs table", module: "module example.com/generated\n\ngo 1.27\n", query: "-- MapAs: " + missingTable + "\n-- Returns: id\n-- ResultMode: one\nSELECT id FROM " + missingTable + ";", want: errs.ErrMapAsTable, unwritten: true},
+		{name: "ResultType keyword", module: "module example.com/generated\n\ngo 1.27\n", query: "-- ResultType: type\n-- Returns: id\nSELECT id FROM users;", want: errs.ErrResultTypeName, unwritten: true},
+		// The test server cannot prepare the SQL, so the ResultType check must
+		// come before query.Verify.
+		{name: "ResultType conflict", module: "module example.com/generated\n\ngo 1.27\n", query: "-- ResultType: Entity\n-- Returns: id\nSELECT id FROM " + missingTable + ";", want: errs.ErrResultTypeConflict, unwritten: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

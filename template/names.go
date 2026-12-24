@@ -2,6 +2,7 @@ package template
 
 import (
 	"github.com/rah-0/margo/conf"
+	"github.com/rah-0/margo/query"
 	"github.com/rah-0/margo/structs"
 	"github.com/rah-0/margo/util"
 )
@@ -59,6 +60,21 @@ func resultInnerType(name, mode string, returns []string) string {
 	return ""
 }
 
+// resultRowType returns the Go type of one row that general query nq returns,
+// where tns are all tables: the struct of its own that resultInnerType names,
+// or, with a ResultType, the Entity of the table it names or else the shared
+// struct of that name. It is "" when nq returns no rows.
+func resultRowType(nq structs.NamedQuery, tns []string) string {
+	inner := resultInnerType(nq.Name, util.NormalizeResultMode(nq.Mode), nq.Returns)
+	switch {
+	case inner == "" || nq.ResultType == "":
+		return inner
+	case query.ResultTypeTable(nq.ResultType, tns) != "":
+		return nq.ResultType + "." + conf.EntityType
+	}
+	return nq.ResultType
+}
+
 // queryRowName returns the row struct of a general rows query.
 func queryRowName(name string) string {
 	return "Query" + name + "Row"
@@ -71,7 +87,8 @@ func rowsQueryNames(name, core string) []string {
 }
 
 // generalQueryNames returns the package-level names that general query nq
-// declares in queries.go, as GetDBFunctionsQueries renders them.
+// declares in queries.go, as GetDBFunctionsQueries renders them. A ResultType
+// is declared once for all of its queries, so sharedTypes lists it instead.
 func generalQueryNames(nq structs.NamedQuery) []string {
 	if len(nq.Rows) > 0 {
 		names := []string{queryRowName(nq.Name), queryResultName(nq.Name)}
@@ -79,7 +96,7 @@ func generalQueryNames(nq structs.NamedQuery) []string {
 	}
 	mode := util.NormalizeResultMode(nq.Mode)
 	var names []string
-	if inner := resultInnerType(nq.Name, mode, nq.Returns); inner != "" {
+	if inner := resultInnerType(nq.Name, mode, nq.Returns); inner != "" && nq.ResultType == "" {
 		names = append(names, inner)
 	}
 	names = append(names, queryResultName(nq.Name), queryCoreName(nq.Name))

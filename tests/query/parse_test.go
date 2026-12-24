@@ -148,6 +148,36 @@ func TestCheckNamedQuery(t *testing.T) {
 			name: "rows without tuple", query: "UpdateAlpha", content: "-- ResultMode: exec\n-- Rows: id\nUPDATE alpha SET id = ?\n",
 			want: errs.ErrRowsTuple, detail: "no VALUES tuple holds a placeholder",
 		},
+		{name: "result type", query: "ListAlpha", content: "-- Returns: id\n-- ResultType: FoundAlpha\nSELECT id FROM alpha\n"},
+		{name: "empty result type", query: "ListAlpha", content: "-- Returns: id\n-- ResultType:\nSELECT id FROM alpha\n"},
+		{
+			name: "result type keyword", query: "ListAlpha", content: "-- Returns: id\n-- ResultType: type\nSELECT id FROM alpha\n",
+			want: errs.ErrResultTypeName, detail: `: "type" is a Go keyword`,
+		},
+		{
+			name: "unexported result type", query: "ListAlpha", content: "-- Returns: id\n-- ResultType: alpha\nSELECT id FROM alpha\n",
+			want: errs.ErrResultTypeName, detail: `: "alpha"`,
+		},
+		{
+			name: "qualified result type", query: "ListAlpha", content: "-- Returns: id\n-- ResultType: Alpha.Entity\nSELECT id FROM alpha\n",
+			want: errs.ErrResultTypeName, detail: `: "Alpha.Entity"`,
+		},
+		{
+			name: "two result types", query: "ListAlpha", content: "-- Returns: id\n-- ResultType: Alpha Beta\nSELECT id FROM alpha\n",
+			want: errs.ErrResultTypeName, detail: `: "Alpha Beta"`,
+		},
+		{
+			name: "result type with exec", query: "DeleteAlpha", content: "-- ResultMode: exec\n-- ResultType: Alpha\nDELETE FROM alpha\n",
+			want: errs.ErrResultTypeMode, detail: `ResultMode is "exec"`,
+		},
+		{
+			name: "result type with rows", query: "InsertAlpha", content: "-- ResultMode: exec\n-- ResultType: Alpha\n-- Rows: id\nINSERT INTO alpha (id) VALUES (?)\n",
+			want: errs.ErrResultTypeMode, detail: `ResultMode is "exec"`,
+		},
+		{
+			name: "result type with MapAs", query: "ListAlpha", content: "-- Returns: id\n-- ResultType: Alpha\n-- MapAs: alpha\nSELECT id FROM alpha\n",
+			want: errs.ErrResultTypeMapAs, detail: `: "alpha"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := query.CheckNamedQuery(query.ExtractNamedQuery(tc.content, tc.query))

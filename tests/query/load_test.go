@@ -260,6 +260,11 @@ func TestLoadNamedQueryValidation(t *testing.T) {
 			want:  errs.ErrRowsRequireExec, file: "BInvalid.sql", detail: `ResultMode is "many"`,
 		},
 		{
+			name:  "result type keyword",
+			files: fstest.MapFS{"BInvalid.sql": {Data: []byte("-- Returns: id\n-- ResultType: func\nSELECT 1 AS id;")}},
+			want:  errs.ErrResultTypeName, file: "BInvalid.sql", detail: `: "func" is a Go keyword`,
+		},
+		{
 			name:  "spaced name",
 			files: fstest.MapFS{"B Invalid.sql": {Data: []byte(valid)}},
 			want:  errs.ErrQueryName, file: "B Invalid.sql", detail: `: "B Invalid"`,

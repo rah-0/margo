@@ -16,7 +16,8 @@ GOWORK=off go -C tests test -count=1 -race -cover -covermode=atomic \
 
 Needs Docker; the suite starts and removes its own MariaDB containers, so no
 database or credentials are needed. It covers migrations, generation, generated
-CRUD and named queries, multi-row writes, and query verification.
+CRUD and named queries, multi-row writes, query verification, and the
+[examples](../examples/README.md).
 
 ```bash
 GOWORK=off go -C tests test -tags=integration -count=1 -race -cover -covermode=atomic \

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/rah-0/margo/conf"
 	"github.com/rah-0/margo/errs"
 	"github.com/rah-0/margo/structs"
 	"github.com/rah-0/margo/util"
@@ -26,9 +27,6 @@ const (
 	entityFile  = "entity.go"
 )
 
-// entityType is the struct of entity.go with one field per column.
-const entityType = "Entity"
-
 // The kinds of schema input, which conflict errors name.
 const (
 	tableInput  = "table"
@@ -38,14 +36,18 @@ const (
 // source is an input of one generated file: a table or column, which kind
 // names, or a named query, whose kind is empty.
 type source struct {
-	kind  string   // tableInput, columnInput, or "" for a named query
-	raw   string   // the table, column, or query name
-	names []string // the file and package scope names it generates
-	field string   // the Entity field it generates, if any
+	kind       string   // tableInput, columnInput, or "" for a named query
+	raw        string   // the table, column, or query name
+	names      []string // the file and package scope names it generates
+	field      string   // the Entity field it generates, if any
+	resultType bool     // names come from the query's ResultType, not its name
 }
 
-// queriesSources returns the inputs of queries.go in input order: each table
-// of tns, whose package queries.go imports, then each general query of nqs.
+// queriesSources returns the inputs of queries.go: each table of tns, whose
+// package queries.go imports, then each general query of nqs, then each type
+// that some of nqs share, and then the Name constants of each shared type.
+// Shared types come last so that one that clashes with a query is blamed, and
+// types precede constants because several types can share a constant.
 func queriesSources(tns []string, nqs []structs.NamedQuery) []source {
 	sources := make([]source, 0, len(tns)+len(nqs))
 	for _, tn := range tns {
@@ -53,6 +55,17 @@ func queriesSources(tns []string, nqs []structs.NamedQuery) []source {
 	}
 	for _, nq := range nqs {
 		sources = append(sources, source{raw: nq.Name, names: generalQueryNames(nq)})
+	}
+	types := sharedTypes(tns, nqs)
+	for _, st := range types {
+		sources = append(sources, source{raw: st.query, names: []string{st.name}, resultType: true})
+	}
+	for _, st := range types {
+		var names []string
+		for _, column := range st.returns {
+			names = append(names, nameConst(column))
+		}
+		sources = append(sources, source{raw: st.query, names: names, resultType: true})
 	}
 	return sources
 }
@@ -84,6 +97,9 @@ func (s source) sentinel() error {
 	case columnInput:
 		return errs.ErrColumnNameConflict
 	}
+	if s.resultType {
+		return errs.ErrResultTypeConflict
+	}
 	return errs.ErrQueryNameConflict
 }
 
@@ -91,7 +107,7 @@ func (s source) sentinel() error {
 // fixed code of the generated file.
 func (s source) declaredError(name, file string) error {
 	if s.kind == "" {
-		return fmt.Errorf(errs.FmtNamedQueryDeclared, s.raw, errs.ErrQueryNameConflict, name, file)
+		return fmt.Errorf(errs.FmtNamedQueryDeclared, s.raw, s.sentinel(), name, file)
 	}
 	return fmt.Errorf(errs.FmtBecomesDeclared, s.sentinel(), s.raw, name, file)
 }
@@ -105,18 +121,19 @@ func (s source) clashError(earlier source, name string) error {
 	case s.kind != "":
 		return fmt.Errorf(errs.FmtBothBecome, s.sentinel(), earlier.raw, s.raw, name)
 	case earlier.kind == "":
-		return fmt.Errorf(errs.FmtNamedQueryAlsoGenerates, s.raw, errs.ErrQueryNameConflict, name, earlier.raw)
+		return fmt.Errorf(errs.FmtNamedQueryAlsoGenerates, s.raw, s.sentinel(), name, earlier.raw)
 	default:
-		return fmt.Errorf(errs.FmtNamedQueryAlsoBecomes, s.raw, errs.ErrQueryNameConflict, name, earlier.kind, earlier.raw)
+		return fmt.Errorf(errs.FmtNamedQueryAlsoBecomes, s.raw, s.sentinel(), name, earlier.kind, earlier.raw)
 	}
 }
 
 // checkConflicts parses content, the rendered code of file, and fails with
 // the conflict sentinel of the input that clashes: errs.ErrTableNameConflict,
-// errs.ErrColumnNameConflict, or errs.ErrQueryNameConflict. A name clashes
+// errs.ErrColumnNameConflict, errs.ErrQueryNameConflict, or, for the ResultType
+// of a query, errs.ErrResultTypeConflict. A name clashes
 // when content declares it more than once in its file and package scope,
 // imports included, or when it is an Entity field and an Entity method. It
-// checks sources in input order and blames the first that clashes: with an
+// checks sources in order and blames the first that clashes: with an
 // earlier source that generates the same name, or else with the fixed code of
 // file. A clash that no source generates is a defect of the templates, and
 // code that does not parse is left to WriteGoFile, which reports it.
@@ -147,8 +164,8 @@ func checkConflicts(file, content string, sources []source) error {
 				return s.declaredError(name, file)
 			}
 		}
-		if s.field != "" && slices.Contains(methods[entityType], s.field) {
-			return fmt.Errorf(errs.FmtBecomesMethod, s.sentinel(), s.raw, s.field, entityType)
+		if s.field != "" && slices.Contains(methods[conf.EntityType], s.field) {
+			return fmt.Errorf(errs.FmtBecomesMethod, s.sentinel(), s.raw, s.field, conf.EntityType)
 		}
 	}
 	return nil

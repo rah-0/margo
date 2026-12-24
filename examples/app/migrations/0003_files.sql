@@ -1,0 +1,12 @@
+CREATE TABLE IF NOT EXISTS files (
+    id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    name VARCHAR(255) NOT NULL,
+    size BIGINT UNSIGNED NOT NULL,
+    added_at DATETIME NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_files (
+    id_playlist BIGINT UNSIGNED NOT NULL,
+    id_file BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (id_playlist, id_file)
+);

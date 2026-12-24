@@ -20,7 +20,7 @@ import (
 // It rejects SELECT * (errs.ErrSelectStarNotAllowed), a query that fails
 // CheckNamedQuery (a name with characters other than letters, digits, and
 // underscores, an unknown -- ResultMode, ResultMode many or one without
-// -- Returns, or invalid -- Rows metadata), and two files that yield the same
+// -- Returns, or invalid -- ResultType or -- Rows metadata), and two files that yield the same
 // query name, such as Foo.sql and Foo.SQL (errs.ErrQueryNameDuplicate). These
 // errors name the file and wrap the sentinel for errors.Is.
 // Use os.DirFS for a disk directory or fs.Sub for a filesystem subdirectory.

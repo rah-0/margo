@@ -33,10 +33,13 @@ func CheckNoSelectStar(queries []string) error {
 // CheckNamedQuery validates a parsed query. Its Name must be able to follow
 // the Query or Exec prefix in a Go identifier, its Mode must be many, one, or
 // exec in any case (empty means many), and a many or one query without Rows
-// must have Returns. It then
+// must have Returns. A ResultType must be an exported Go identifier on a many
+// or one query without MapAs. It then
 // validates the Rows metadata with CheckRows, which requires ResultMode exec.
 // Errors wrap errs.ErrQueryName, errs.ErrResultModeInvalid,
-// errs.ErrReturnsRequired, or a sentinel returned by CheckRows.
+// errs.ErrReturnsRequired, errs.ErrResultTypeName, errs.ErrResultTypeMode,
+// errs.ErrResultTypeMapAs, or a sentinel returned by CheckRows.
+// CheckResultTypes validates ResultType across queries.
 func CheckNamedQuery(nq structs.NamedQuery) error {
 	if !util.IsIdentifierSuffix(nq.Name) {
 		return fmt.Errorf(errs.FmtWrapQuoted, errs.ErrQueryName, nq.Name)
@@ -51,11 +54,14 @@ func CheckNamedQuery(nq structs.NamedQuery) error {
 	if mode != conf.ResultModeExec && len(nq.Returns) == 0 && len(nq.Rows) == 0 {
 		return fmt.Errorf(errs.FmtResultMode, errs.ErrReturnsRequired, mode)
 	}
+	if err := checkResultType(nq); err != nil {
+		return err
+	}
 	return CheckRows(nq)
 }
 
-// ExtractNamedQuery parses SQL and its Params, Returns, ResultMode, MapAs, and
-// Rows metadata without validating them; CheckNamedQuery does. Mode keeps an
+// ExtractNamedQuery parses SQL and its Params, Returns, ResultMode, ResultType,
+// MapAs, and Rows metadata without validating them; CheckNamedQuery does. Mode keeps an
 // unknown ResultMode value in lower case so that it can be reported. With
 // Rows, RowStart and RowEnd locate the VALUES tuple that holds every
 // placeholder in Query. They stay zero when the SQL has no such tuple, which
@@ -65,7 +71,7 @@ func ExtractNamedQuery(content string, name string) structs.NamedQuery {
 		params, returns, rows []string
 		mode                  = conf.ResultModeMany
 		cleanLines            []string
-		mapAs                 string
+		mapAs, resultType     string
 	)
 
 	for line := range strings.SplitSeq(content, "\n") {
@@ -99,6 +105,12 @@ func ExtractNamedQuery(content string, name string) structs.NamedQuery {
 			mode = util.ParseResultMode(v)
 			continue
 		}
+		if v, ok := util.TrimPrefixCase(trim, "-- ResultType:"); ok {
+			if v != "" {
+				resultType = v
+			}
+			continue
+		}
 		// ignore other comment lines
 		if util.IsSQLLineComment(trim) {
 			continue
@@ -116,6 +128,7 @@ func ExtractNamedQuery(content string, name string) structs.NamedQuery {
 		Returns:      returns,
 		Mode:         mode, // "many" | "one" | "exec", or an unknown value CheckNamedQuery rejects
 		MapAs:        mapAs,
+		ResultType:   resultType,
 		Rows:         rows,
 	}
 	if len(rows) > 0 {
