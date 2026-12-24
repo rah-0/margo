@@ -272,9 +272,8 @@ them:
 
 All queries that name a shared type must have the same `Returns` names in the
 same order. A table's query may return only some of its columns, written as
-their exact names; the other `Entity` fields stay `""`. Shared types also get
-`Name…` constants. The functions stay in the database package; use `MapAs`
-instead to place them in the table's package.
+their exact names; the other `Entity` fields stay `""`. The functions stay in the
+database package; use `MapAs` instead to place them in the table's package.
 
 See [Result types](examples/result-types/README.md) for the SQL and generated Go
 of each case and the errors for invalid names.

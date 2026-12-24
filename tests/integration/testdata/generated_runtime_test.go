@@ -514,13 +514,6 @@ func TestQueryResultTypeShared(t *testing.T) {
 	if none.Error != nil || none.Exists || none.Entity != nil {
 		t.Errorf("one query without a row: %+v", none)
 	}
-	for got, want := range map[string]string{
-		generated.NameAnimalLength: "AnimalLength",
-		generated.NameAnimal:       "Animal",
-		generated.NameTestField:    "TestField",
-	} {
-		assertField(t, "Name constant", got, want)
-	}
 }
 
 func TestQueryResultTypeTable(t *testing.T) {

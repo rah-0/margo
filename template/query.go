@@ -29,9 +29,9 @@ import (
 // with errs.ErrTableNameConflict when the package of a table has the name of
 // a declaration of queries.go, and with errs.ErrQueryNameConflict when a name
 // that a general query generates is declared twice in queries.go: by
-// queries.go itself, by a table package, or by an earlier query. The type
-// that queries share by ResultType, and its Name constants, fail the same way
-// with errs.ErrResultTypeConflict. Rendering does not know the columns of
+// queries.go itself, by a table package, or by an earlier query. A type that
+// queries share by ResultType fails the same way with
+// errs.ErrResultTypeConflict. Rendering does not know the columns of
 // tables, so check a query that returns a table's Entity with
 // query.CheckResultTypeColumns first, or queries.go may not compile.
 func (r Renderer) CreateGoFileQueries(tns []string, queries []structs.NamedQuery) ([]structs.NamedQuery, error) {
@@ -86,7 +86,6 @@ func (r Renderer) GetFileContentQueries(pathModuleOutput string, tns []string, n
 	t += GetVarsQueries(nqs)
 	t += GetStructsQueries(hasCustomQueries)
 	t += GetGeneralFunctionsQueries(tns, hasCustomQueries)
-	t += getSharedTypes(sharedTypes(tns, nqs))
 	t += GetDBFunctionsQueries(tns, nqs)
 	if hasRowsQueries(nqs) {
 		t += getRowsFunctions()
@@ -169,10 +168,11 @@ func GetGeneralFunctionsQueries(tns []string, hasCustomQueries bool) string {
 }
 
 // GetDBFunctionsQueries renders the result types and functions of general
-// queries nqs, where tns are all tables. It leaves out the types that queries
-// share by ResultType, which GetFileContentQueries renders once.
+// queries nqs, where tns are all tables. A type that queries share by
+// ResultType is rendered once, with the first of them.
 func GetDBFunctionsQueries(tns []string, nqs []structs.NamedQuery) string {
 	t := ""
+	shared := sharedTypes(tns, nqs)
 
 	genCore := func(nq structs.NamedQuery, mode string, fields []string, hasParams bool, innerType string) string {
 		resType := innerType
@@ -265,7 +265,8 @@ func GetDBFunctionsQueries(tns []string, nqs []structs.NamedQuery) string {
 
 		// struct for query modes - generate inner result struct if needed
 		innerType := resultRowType(nq, tns)
-		if innerType != "" && nq.ResultType == "" {
+		declared := nq.ResultType == "" || slices.Contains(shared, sharedType{name: nq.ResultType, query: nq.Name})
+		if innerType != "" && declared {
 			t += stringStruct(innerType, fields)
 		}
 		t += getQueryResultStruct(nq.Name, mode, innerType)

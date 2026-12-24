@@ -134,7 +134,8 @@ LEFT JOIN playlist_files AS pf ON pf.id_file = f.id AND pf.id_playlist = ?
 ORDER BY f.size DESC
 ```
 
-`App/queries.go` declares the struct once, with a `Name…` constant per field:
+`App/queries.go` declares the struct once, before the first query that returns
+it:
 
 ```go
 type CheckedFile struct {
@@ -143,13 +144,6 @@ type CheckedFile struct {
     Size    string
     Checked string
 }
-
-const (
-    NameId      = "Id"
-    NameName    = "Name"
-    NameSize    = "Size"
-    NameChecked = "Checked"
-)
 
 type QueryCheckedFilesByNameAscResult struct {
     Entities []*CheckedFile
@@ -184,9 +178,6 @@ func QueryCheckedFilesBySizeDescCtx(ctx context.Context, params *QueryParams) *Q
 func QueryCheckedFilesBySizeDescTx(tx *sql.Tx, params *QueryParams) *QueryCheckedFilesBySizeDescResult
 func QueryCheckedFilesBySizeDescCtxTx(ctx context.Context, tx *sql.Tx, params *QueryParams) *QueryCheckedFilesBySizeDescResult
 ```
-
-Shared types that have a field in common also have its constant in common:
-`appdb.NameId` is declared once and serves every shared type with an `Id`.
 
 ## A single row of a shared struct
 
@@ -302,9 +293,6 @@ A shared type's name clashes with another name. Each of these is the
 | `QueryLargestFilesResult` | A type or function generated for a query | `create queries file: named query "CheckedFilesByNameAsc": query: -- ResultType conflicts with a name in the generated code: QueryLargestFilesResult, which named query "LargestFiles" also generates` |
 | `QueryParams` | Another name in `queries.go` | `create queries file: named query "CheckedFilesByNameAsc": query: -- ResultType conflicts with a name in the generated code: QueryParams, which the generated queries.go already declares` |
 | `type` | A Go keyword | `load queries: validate query file "CheckedFilesByNameAsc.sql": query: -- ResultType must be an exported Go identifier: "type" is a Go keyword` |
-
-A `Name…` constant can clash too, such as `NameId` with the package of a table
-named `name_id`.
 
 The tag also fails with a name that is not an exported Go identifier, such as
 `files`; with `ResultMode: exec`, which returns no rows; and with `MapAs`:

@@ -119,41 +119,41 @@ func TestResultTypes(t *testing.T) {
 	if !maps.EqualFunc(got, want, slices.Equal) {
 		t.Errorf("generated structs = %q, want %q", got, want)
 	}
-	if got, want := stringConsts(t, string(content)), map[string]string{"NameUuid": "Uuid", "NameAnimalRank": "AnimalRank"}; !maps.Equal(got, want) {
-		t.Errorf("generated constants = %q, want %q", got, want)
-	}
 	testGeneratedPackages(t, renderer.OutputPath)
 }
 
-// TestResultTypesShareNameConsts checks that shared types with fields in
-// common declare each Name constant once, also when two column names become
-// one field name.
-func TestResultTypesShareNameConsts(t *testing.T) {
+// TestSharedTypeBesideFirstQuery checks that each shared type is declared
+// right before the result struct of the first query that returns it, and only
+// there.
+func TestSharedTypeBesideFirstQuery(t *testing.T) {
 	t.Parallel()
 	renderer := setupTemplateTest(t)
-	if err := renderer.PathCreateDBDir(); err != nil {
-		t.Fatal(err)
+	content := renderer.GetFileContentQueries(generatedModulePath, []string{"alpha"}, []structs.NamedQuery{
+		resultTypeQuery("A", "Alpha", "uuid"),
+		resultTypeQuery("B", "First", "uuid"),
+		query.ExtractNamedQuery(conflictListBetaSQL, "C"),
+		resultTypeQuery("D", "Second", "uuid animal"),
+		resultTypeQuery("E", "First", "uuid"),
+		resultTypeQuery("F", "Second", "uuid animal"),
+	})
+	var types []string
+	for line := range strings.SplitSeq(content, "\n") {
+		if name, ok := strings.CutPrefix(line, "type "); ok {
+			types = append(types, strings.TrimSuffix(name, " struct {"))
+		}
 	}
-	if _, err := renderer.CreateGoFileQueries(nil, []structs.NamedQuery{
-		resultTypeQuery("ListFirst", "First", "uuid last_update"),
-		resultTypeQuery("ListSecond", "Second", "LastUpdate uuid name"),
-	}); err != nil {
-		t.Fatal(err)
+	want := []string{
+		"NamedQuery", "QueryParams", "QueryAResult", "First", "QueryBResult", "QueryCResultInner", "QueryCResult",
+		"Second", "QueryDResult", "QueryEResult", "QueryFResult",
 	}
-	content, err := os.ReadFile(filepath.Join(renderer.OutputPath, "MargoTest", "queries.go"))
-	if err != nil {
-		t.Fatal(err)
+	if !slices.Equal(types, want) {
+		t.Errorf("type order = %q, want %q", types, want)
 	}
-	want := map[string]string{"NameUuid": "Uuid", "NameLastUpdate": "LastUpdate", "NameName": "Name"}
-	if got := stringConsts(t, string(content)); !maps.Equal(got, want) {
-		t.Errorf("generated constants = %q, want %q", got, want)
-	}
-	testGeneratedPackages(t, renderer.OutputPath)
 }
 
-// TestResultTypeConflicts checks that a shared type whose name, or whose Name
-// constant, clashes with another generated name is rejected before any file is
-// written, naming the first query that uses the type.
+// TestResultTypeConflicts checks that a shared type whose name clashes with
+// another generated name is rejected before any file is written, naming the
+// first query that uses the type.
 func TestResultTypeConflicts(t *testing.T) {
 	t.Parallel()
 	list := query.ExtractNamedQuery(conflictListBetaSQL, "List")
@@ -190,34 +190,13 @@ func TestResultTypeConflicts(t *testing.T) {
 			blamed:  "Find", detail: "QueryParams" + conflictInQueries,
 		},
 		{
-			name:    "own Name constant",
-			queries: []structs.NamedQuery{resultTypeQuery("Find", "NameUuid", "uuid")},
-			blamed:  "Find", detail: `NameUuid, which named query "Find" also generates`,
-		},
-		{
-			name: "Name constant of types that share it",
+			name: "type of two queries",
 			queries: []structs.NamedQuery{
-				resultTypeQuery("First", "First", "uuid"),
-				resultTypeQuery("Second", "Second", "uuid"),
-				resultTypeQuery("Third", "NameUuid", "animal"),
+				resultTypeQuery("First", "QueryListResult", "uuid"),
+				resultTypeQuery("Second", "QueryListResult", "uuid"),
+				list,
 			},
-			blamed: "First", detail: `NameUuid, which named query "Third" also generates`,
-		},
-		{
-			name:    "Name constant and table",
-			tables:  []string{"name_uuid"},
-			queries: []structs.NamedQuery{resultTypeQuery("Find", "Found", "uuid")},
-			blamed:  "Find", detail: `NameUuid, which table "name_uuid" also becomes`,
-		},
-		{
-			name:   "later Name constant of a later type and table",
-			tables: []string{"name_animal"},
-			queries: []structs.NamedQuery{
-				resultTypeQuery("First", "First", "uuid"),
-				resultTypeQuery("Second", "Second", "uuid animal"),
-				resultTypeQuery("Third", "Second", "uuid animal"),
-			},
-			blamed: "Second", detail: `NameAnimal, which table "name_animal" also becomes`,
+			blamed: "First", detail: `QueryListResult, which named query "List" also generates`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

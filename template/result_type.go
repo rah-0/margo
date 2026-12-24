@@ -5,15 +5,13 @@ import (
 
 	"github.com/rah-0/margo/query"
 	"github.com/rah-0/margo/structs"
-	"github.com/rah-0/margo/util"
 )
 
 // sharedType is a struct of queries.go that every general query with its name
 // as ResultType returns.
 type sharedType struct {
-	name    string   // the ResultType
-	query   string   // the first query that names it, which conflict errors name
-	returns []string // the Returns of each query that names it
+	name  string // the ResultType
+	query string // the first query that names it, which declares it
 }
 
 // sharedTypes returns the types that general queries nqs share, in the order
@@ -28,27 +26,7 @@ func sharedTypes(tns []string, nqs []structs.NamedQuery) []sharedType {
 		if slices.ContainsFunc(types, func(st sharedType) bool { return st.name == nq.ResultType }) {
 			continue
 		}
-		types = append(types, sharedType{name: nq.ResultType, query: nq.Name, returns: nq.Returns})
+		types = append(types, sharedType{name: nq.ResultType, query: nq.Name})
 	}
 	return types
-}
-
-// getSharedTypes renders the struct of each of types, followed by one const
-// block with the Name constant of each field. Types that have a field in
-// common also have its constant in common, as both hold the field's name.
-func getSharedTypes(types []sharedType) string {
-	if len(types) == 0 {
-		return ""
-	}
-	t := ""
-	var columns []string // one per field name
-	for _, st := range types {
-		t += stringStruct(st.name, st.returns)
-		for _, name := range st.returns {
-			if !slices.ContainsFunc(columns, func(column string) bool { return util.NormalizeString(column) == util.NormalizeString(name) }) {
-				columns = append(columns, name)
-			}
-		}
-	}
-	return t + nameConsts(columns)
 }

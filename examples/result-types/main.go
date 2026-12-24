@@ -108,7 +108,7 @@ func run(ctx context.Context, port string, output io.Writer) (err error) {
 		return one.Error
 	}
 	if one.Exists {
-		fmt.Fprintf(output, "%s of %s: %s\n", appdb.NameChecked, one.Entity.Name, one.Entity.Checked)
+		fmt.Fprintf(output, "Checked of %s: %s\n", one.Entity.Name, one.Entity.Checked)
 	}
 	return nil
 }

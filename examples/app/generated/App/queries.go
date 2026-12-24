@@ -150,13 +150,6 @@ type CheckedFile struct {
 	Checked string
 }
 
-const (
-	NameId      = "Id"
-	NameName    = "Name"
-	NameSize    = "Size"
-	NameChecked = "Checked"
-)
-
 type QueryCheckedFileByIdResult struct {
 	Entity *CheckedFile
 	Error  error

@@ -5,6 +5,12 @@ first. Each entry compares a version with its previous release and gives the
 migration. When skipping releases, apply every intervening entry, oldest to
 newest.
 
+## v0.9.0 — compared with v0.8.0
+
+| Affected | Change | Migration |
+| --- | --- | --- |
+| Code that uses the `Name…` constants of shared [result types](README.md#result-types), such as `appdb.NameChecked` | The regenerated database package no longer declares them. Table packages keep theirs. | Use the constant of a table with that field, such as `files.NameSize`, or the field name itself. |
+
 ## v0.8.0 — compared with v0.7.1
 
 | Affected | Change | Migration |

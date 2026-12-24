@@ -44,10 +44,9 @@ type source struct {
 }
 
 // queriesSources returns the inputs of queries.go: each table of tns, whose
-// package queries.go imports, then each general query of nqs, then each type
-// that some of nqs share, and then the Name constants of each shared type.
-// Shared types come last so that one that clashes with a query is blamed, and
-// types precede constants because several types can share a constant.
+// package queries.go imports, then each general query of nqs, and then each
+// type that some of nqs share. Shared types come last so that one that clashes
+// with a query is blamed.
 func queriesSources(tns []string, nqs []structs.NamedQuery) []source {
 	sources := make([]source, 0, len(tns)+len(nqs))
 	for _, tn := range tns {
@@ -56,16 +55,8 @@ func queriesSources(tns []string, nqs []structs.NamedQuery) []source {
 	for _, nq := range nqs {
 		sources = append(sources, source{raw: nq.Name, names: generalQueryNames(nq)})
 	}
-	types := sharedTypes(tns, nqs)
-	for _, st := range types {
+	for _, st := range sharedTypes(tns, nqs) {
 		sources = append(sources, source{raw: st.query, names: []string{st.name}, resultType: true})
-	}
-	for _, st := range types {
-		var names []string
-		for _, column := range st.returns {
-			names = append(names, nameConst(column))
-		}
-		sources = append(sources, source{raw: st.query, names: names, resultType: true})
 	}
 	return sources
 }
