@@ -58,15 +58,15 @@ func queriesSources(tns []string, nqs []structs.NamedQuery) []source {
 }
 
 // entitySources returns the inputs of entity.go in input order: each column
-// of tfs, which becomes an Entity field and a Field constant, then each MapAs
-// query of nqs.
+// of tfs, which becomes an Entity field, a Field constant, and a Name constant,
+// then each MapAs query of nqs.
 func entitySources(tfs []structs.TableField, nqs []structs.NamedQuery) []source {
 	sources := make([]source, 0, len(tfs)+len(nqs))
 	for _, tf := range tfs {
 		sources = append(sources, source{
 			kind:  columnInput,
 			raw:   tf.Name,
-			names: []string{fieldConst(tf.Name)},
+			names: []string{fieldConst(tf.Name), nameConst(tf.Name)},
 			field: util.NormalizeString(tf.Name),
 		})
 	}

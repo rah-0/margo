@@ -64,10 +64,14 @@ generated/
 
 Each table gets its own package, and database, table, and column names become Go
 identifiers: `app` → `App`, `user_profiles` → `UserProfiles`, column
-`last_update` → field `LastUpdate` and constant `FieldLastUpdate`. Generation
-fails when names cannot become distinct Go identifiers or collide with names the
-generated code declares. Database and table names must also be ASCII, distinct
-when case is ignored, and not Windows device names such as `aux`.
+`last_update` → field `LastUpdate`. Each column also gets two constants:
+`FieldLastUpdate = "last_update"` holds the column name and
+`NameLastUpdate = "LastUpdate"` the Go field name.
+
+Generation fails when names cannot become distinct Go identifiers or collide
+with names the generated code declares. Database and table names must also be
+ASCII, distinct when case is ignored, and not Windows device names such as
+`aux`.
 
 Regeneration overwrites generated files, so keep application code separate; it
 does not remove obsolete files. A failed generation may leave partial output,
@@ -195,6 +199,10 @@ for _, match := range result.Entities {
     fmt.Println(match.Id, match.Name)
 }
 ```
+
+The `Name…` constants hold the entity's field names, which are also its JSON
+names, for example to report which field of a request is invalid. Query
+parameters accept only the `Field…` constants.
 
 | Operation | Behavior |
 | --- | --- |

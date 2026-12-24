@@ -176,8 +176,8 @@ func TestCreateGoFilesWithoutModuleDoesNotCreateOutput(t *testing.T) {
 
 // TestGeneratedConstsQuoteNames renders a database, table, and column named
 // with a backtick, a double quote, and a backslash: the generated code must
-// parse, FQTN must hold the MariaDB-quoted table name, and a Field constant
-// the raw column name.
+// parse, FQTN must hold the MariaDB-quoted table name, a Field constant the raw
+// column name, and a Name constant the Go field name.
 func TestGeneratedConstsQuoteNames(t *testing.T) {
 	t.Parallel()
 	const (
@@ -190,19 +190,57 @@ func TestGeneratedConstsQuoteNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"FQTN": quoted + ".`alpha`", "FieldUuid": "uuid", "FieldAnimal": "animal"}
+	want := map[string]string{"FQTN": quoted + ".`alpha`", "FieldUuid": "uuid", "FieldAnimal": "animal", "NameUuid": "Uuid", "NameAnimal": "Animal"}
 	if got := stringConsts(t, entity); !maps.Equal(got, want) {
 		t.Errorf("entity constants = %q, want %q", got, want)
 	}
 
-	// The package clause and Field identifiers keep these characters, so the
-	// table and column names are checked in the const block alone, with the
-	// Field identifier renamed.
+	// The package clause and the constant identifiers keep these characters, so
+	// the table and column names are checked in the const blocks alone, with the
+	// identifiers renamed.
 	consts := renderer.GetConsts(name, []structs.TableField{{Name: name}})
-	consts = strings.Replace(consts, "Field"+util.NormalizeString(name)+" ", "FieldName ", 1)
-	want = map[string]string{"FQTN": quoted + "." + quoted, "FieldName": name}
+	field := util.NormalizeString(name)
+	consts = strings.Replace(consts, "Field"+field+" ", "FieldName ", 1)
+	consts = strings.Replace(consts, "Name"+field+" ", "NameName ", 1)
+	want = map[string]string{"FQTN": quoted + "." + quoted, "FieldName": name, "NameName": field}
 	if got := stringConsts(t, "package p\n\n"+consts); !maps.Equal(got, want) {
 		t.Errorf("constants = %q, want %q", got, want)
+	}
+}
+
+// TestGeneratedNameConsts checks that every column gets a Name constant that
+// holds the name of its Entity field, beside the Field constant that holds the
+// column name. Columns that themselves start with name must not clash.
+func TestGeneratedNameConsts(t *testing.T) {
+	t.Parallel()
+	columns := map[string]string{ // column → Entity field
+		"uuid":        "Uuid",
+		"name":        "Name",
+		"name_uuid":   "NameUuid",
+		"named_query": "NamedQuery",
+		"last_update": "LastUpdate",
+		"odometerKm":  "OdometerKm",
+	}
+	renderer := setupTemplateTest(t)
+	want := map[string]string{"FQTN": "`margo_test`.`alpha`"}
+	var tfs []structs.TableField
+	for column, field := range columns {
+		tfs = append(tfs, structs.TableField{Name: column})
+		want["Field"+field] = column
+		want["Name"+field] = field
+	}
+	mapped := query.ExtractNamedQuery(conflictListAlphaSQL, "ListAlpha")
+	entity, err := renderer.GetFileContentEntity("alpha", tfs, []structs.NamedQuery{mapped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stringConsts(t, entity); !maps.Equal(got, want) {
+		t.Errorf("entity constants = %q, want %q", got, want)
+	}
+	for _, field := range columns {
+		if !strings.Contains(entity, "\n"+field+" string `json:\",omitempty,omitzero\"`\n") {
+			t.Errorf("Entity has no field %s that takes its JSON name from Go", field)
+		}
 	}
 }
 

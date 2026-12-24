@@ -106,6 +106,12 @@ func fieldConst(column string) string {
 	return "Field" + util.NormalizeString(column)
 }
 
+// nameConst returns the generated constant that holds the name of a column's
+// Entity field.
+func nameConst(column string) string {
+	return "Name" + util.NormalizeString(column)
+}
+
 // ptrVar returns the generated *string variable that a column scans into.
 func ptrVar(column string) string {
 	return "ptr" + util.NormalizeString(column)

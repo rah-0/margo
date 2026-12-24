@@ -42,7 +42,7 @@ func (r Renderer) CreateGoFileEntity(rawTableName string, tfs []structs.TableFie
 // neither Rows nor Returns, with errs.ErrRowsColumn or errs.ErrReturnsColumn
 // when a Rows or Returns name of a query is not exactly a column, with
 // errs.ErrColumnNameConflict when a column becomes an Entity field with the
-// name of an Entity method or a Field constant that entity.go also declares,
+// name of an Entity method or a constant that entity.go also declares,
 // and with errs.ErrQueryNameConflict when a name that a query generates is
 // declared twice in entity.go: by entity.go itself or by an earlier query.
 func (r Renderer) GetFileContentEntity(rawTableName string, tfs []structs.TableField, nqs []structs.NamedQuery) (string, error) {
@@ -102,13 +102,19 @@ func columnNames(tfs []structs.TableField) []string {
 	return names
 }
 
-// GetConsts renders FQTN, the quoted MariaDB name of the table, and one Field
-// constant per column holding its raw name, all as Go string literals.
+// GetConsts renders two const blocks of Go string literals: FQTN, the quoted
+// MariaDB name of the table, with one Field constant per column holding its raw
+// name, then one Name constant per column holding the name of its Entity field.
 func (r Renderer) GetConsts(rawTableName string, tfs []structs.TableField) string {
 	t := "const (\n"
 	t += "FQTN = " + strconv.Quote(util.QuoteIdent(r.DBName)+"."+util.QuoteIdent(rawTableName)) + "\n"
 	for _, tf := range tfs {
 		t += fieldConst(tf.Name) + " = " + strconv.Quote(tf.Name) + "\n"
+	}
+	t += ")\n\n"
+	t += "const (\n"
+	for _, tf := range tfs {
+		t += nameConst(tf.Name) + " = " + strconv.Quote(util.NormalizeString(tf.Name)) + "\n"
 	}
 	t += ")\n\n"
 	return t
