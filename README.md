@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="margo.png" alt="MarGO: MariaDB's sea lion with Go's gopher" width="280">
+  <img src="margo.png" alt="MarGO logo with the Go gopher holding a database" width="280">
 </p>
 
 # MarGO
@@ -314,3 +314,6 @@ with `go run ./cmd/margo` or `go build ./cmd/margo`.
 Less boilerplate, more time to build. If MarGO made your work easier, buy me a coffee and help fuel what comes next ☕
 
 [![Buy Me A Coffee](https://cdn.buymeacoffee.com/buttons/default-orange.png)](https://www.buymeacoffee.com/rah.0)
+
+The MarGO logo adapts Renee French’s [Go gopher](https://go.dev/blog/gopher)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
